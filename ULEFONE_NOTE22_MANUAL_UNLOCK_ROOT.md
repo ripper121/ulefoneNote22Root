@@ -150,7 +150,12 @@ Outline of the unlock as executed (do the backup in section 1b first!):
 5. The unlock invalidates the old userdata encryption keys (recovery reports
    `init_user0_failed` / "Need to Wipe userdata"). Wipe userdata/metadata
    (`fastboot erase userdata`, `fastboot erase metadata`, or Recovery factory reset),
-   restore stock `splloader`, `splloader_bak`, `boot_b` from the backup via AutoD.
+   then restore stock `splloader`, `splloader_bak` and `boot_b` from the backup via AutoD
+   (exact command in the block below) and **verify the restore**.
+   > **Do not skip the SPL verification.** The AutoD `splloader` write can fail mid-way
+   > (`SerialException` / `Reset failed ... ClearCommError`). If it does, a patched/experimental
+   > SPL stays in eMMC and Android boots into a ~73 s reboot loop (see section 5).
+   > Retry the AutoD restore, or write `restore\splloader.bin` from rooted Android as shown in step 6.
 6. Verify:
 
    ```powershell
@@ -158,8 +163,33 @@ Outline of the unlock as executed (do the backup in section 1b first!):
    adb -s <serial> shell getprop ro.boot.verifiedbootstate  # orange
    ```
 
-If the phone is already unlocked (`ro.boot.flash.locked=0`, `verifiedbootstate=orange`),
-skip this section and go to section 3.
+   Verify that the eMMC boot chain is actually stock (run from rooted Android — after section 3
+   step 8 allows `adb shell su`, or check the same values with the AutoD reader / `autod_read_part.py`):
+
+   ```powershell
+   # spl_a (mmcblk0boot0), first 256 KiB — must print 735d2b7e691ac936c23223ed22fb33d0733b23170246f3032951f9d85373b34b
+   adb -s <serial> shell su -c "dd if=/dev/block/mmcblk0boot0 bs=262144 count=1 2>/dev/null | sha256sum"
+   # spl_b (mmcblk0boot1), first 256 KiB — must print the same hash
+   adb -s <serial> shell su -c "dd if=/dev/block/mmcblk0boot1 bs=262144 count=1 2>/dev/null | sha256sum"
+   # boot_b — must print 03fa529bda8595d164f27e9c0bc237480080240f8fa129dc1cb1e36580f969a8
+   adb -s <serial> shell su -c "dd if=/dev/block/by-name/boot_b bs=1048576 2>/dev/null | sha256sum"
+   ```
+
+   If either SPL hash differs (or `boot_b` still starts with `DHTB` instead of `ANDROID!`), the restore
+   did not take. Repair it from rooted Android (reversible; stock images are in `restore\`):
+
+   ```powershell
+   adb -s <serial> push restore\splloader.bin /data/local/tmp/spl_stock.bin
+   adb -s <serial> push restore\boot_b.img   /data/local/tmp/boot_b_stock.img
+   adb -s <serial> shell su -c "echo 0 > /sys/block/mmcblk0boot0/force_ro; echo 0 > /sys/block/mmcblk0boot1/force_ro; dd if=/data/local/tmp/spl_stock.bin of=/dev/block/mmcblk0boot0 bs=262144 count=1 conv=fsync; dd if=/data/local/tmp/spl_stock.bin of=/dev/block/mmcblk0boot1 bs=262144 count=1 conv=fsync; dd if=/data/local/tmp/boot_b_stock.img of=/dev/block/by-name/boot_b bs=1048576 conv=fsync; sync"
+   ```
+
+   Then re-run the three hash checks above. Reboot and confirm the phone stays up (the previous loop
+   froze the kernel at ~47 s uptime).
+
+If the phone is already unlocked (`ro.boot.flash.locked=0`, `verifiedbootstate=orange`), skip the
+unlock steps above and go to section 3 — but still run the stock boot-chain checks in step 6:
+a left-over patched SPL from an earlier unlock attempt causes the ~73 s reboot loop (section 5).
 
 ### Exact unlock artifacts and commands (from the 2026-12-19 session)
 
@@ -201,7 +231,15 @@ python exploit_dev\autod_write_multi.py splloader=exploit_dev\zeros-256k.bin spl
 #    then wipe userdata (unlock invalidated old encryption keys):
 fastboot erase userdata
 fastboot erase metadata
-#    and restore stock splloader, splloader_bak, boot_b from the 12-15 backup via AutoD
+```
+
+```powershell
+# 5) Restore stock splloader, splloader_bak and boot_b via AutoD (verified readback):
+adb -s <serial> shell reboot autodloader
+python exploit_dev\autod_write_multi.py splloader=restore\splloader.bin splloader_bak=restore\splloader_bak.bin boot_b=restore\boot_b.img
+#    If the splloader write fails/resets (Reset failed / SerialException), DO NOT boot with the
+#    leftover SPL: retry the restore, or write restore\splloader.bin to mmcblk0boot0/boot1 from
+#    rooted Android and check the hashes (section 2, step 6).
 ```
 
 Notes:
@@ -209,6 +247,9 @@ Notes:
   the COM port unresponsive until a full power cycle. Redirect to a file instead.
 - For the SPL chainload, `CHECK_BAUD FAIL` / `usb_send failed` is expected — the SPL is not a downloader; after ~5 s
   the phone re-enumerates (ADB or AutoD).
+- **Verify the SPL/boot_b restore after step 5** (section 2, step 6). The AutoD restore is not atomic: if
+  `splloader` fails mid-write, a custom/experimental SPL stays in `spl_a`/`spl_b` and the phone boot-loops
+  after unlock (see section 5).
 
 > Do **not** try to flash the modified `init_boot` with the bootloader's `fastboot`
 > (or the AutoD downloader). U-Boot runs `secure_avb_verify_image()` on `init_boot`
@@ -305,6 +346,25 @@ fastboot -s <serial> reboot
 
 (`dtb_a` and `dtbo_a` were also extracted to `research\restore-slot-a\` in the original backup folder.)
 
+If the phone still shows the **~73 s reboot loop while Android is running** (kernel freezes ~47 s after kernel
+start, PMIC watchdog resets ~30 s later), the slot-A boot chain is not the problem — the **eMMC boot-partition
+SPL is not stock** (leftover patched/experimental SPL from the unlock work). Restore it from `restore\`:
+
+```powershell
+# Option A — from rooted Android (phone stays up long enough to run adb in the first ~40 s after boot):
+adb -s <serial> push restore\splloader.bin /data/local/tmp/spl_stock.bin
+adb -s <serial> push restore\boot_b.img   /data/local/tmp/boot_b_stock.img
+adb -s <serial> shell su -c "echo 0 > /sys/block/mmcblk0boot0/force_ro; echo 0 > /sys/block/mmcblk0boot1/force_ro; dd if=/data/local/tmp/spl_stock.bin of=/dev/block/mmcblk0boot0 bs=262144 count=1 conv=fsync; dd if=/data/local/tmp/spl_stock.bin of=/dev/block/mmcblk0boot1 bs=262144 count=1 conv=fsync; dd if=/data/local/tmp/boot_b_stock.img of=/dev/block/by-name/boot_b bs=1048576 conv=fsync; sync"
+
+# Option B — retry the AutoD restore:
+#   adb -s <serial> shell reboot autodloader
+#   python exploit_dev\autod_write_multi.py splloader=restore\splloader.bin splloader_bak=restore\splloader_bak.bin boot_b=restore\boot_b.img
+```
+
+Expected after restore:
+- first 256 KiB of `/dev/block/mmcblk0boot0` and `/dev/block/mmcblk0boot1`: SHA-256 `735d2b7e691ac936c23223ed22fb33d0733b23170246f3032951f9d85373b34b`
+- full `/dev/block/by-name/boot_b`: SHA-256 `03fa529bda8595d164f27e9c0bc237480080240f8fa129dc1cb1e36580f969a8`
+
 The full eMMC image (`emmc-user-area.img`) is the last-resort restore source.
 
 ---
@@ -331,9 +391,24 @@ The full eMMC image (`emmc-user-area.img`) is the last-resort restore source.
 - The unlock marker is a 64-byte signed record at `miscdata@0x2000`
   (32-byte prefix + 16-byte tag ×2), generated by TrustOS with a chip-unique HUK key
   (cannot be computed/written offline). Locked `miscdata@0x2000` is 64 zero bytes.
-- After the failed bootloader/AutoD writes the phone once showed a ~70 s reboot loop
-  (`persist.sys.boot.reason.history` = `reboot` every ~71 s). A normal repower
-  (battery out/in, no keys) cleared it.
+- **~73 s reboot loop after the unlock work = leftover modified SPL in the eMMC boot partitions.**
+  This is caused by an incomplete restore: the AutoD `splloader` write can fail mid-way
+  (`Reset failed` / `SerialException: ClearCommError`) leaving a patched/experimental SPL in
+  `spl_a`/`spl_b` (`/dev/block/mmcblk0boot0`/`mmcblk0boot1`), and `boot_b` can be left holding the
+  staged `DHTB` exploit payload instead of the stock `ANDROID!` boot image.
+  Symptoms with the modified SPL: Android boots to `sys.boot_completed=1`, then the whole kernel
+  freezes at ~47.4 s after kernel start — exactly at the first Unisoc watchdog/native_hang_monitor
+  timer event (logcat: `UnisocWatchdogImpl sendMessage:0` + `UNISOCWATCHDOG_MESSAGE_TIMER30 trigger`;
+  kernel: `systemserver cmd2 , get para: ( 100)`). The PMIC watchdog resets the SoC ~30 s later, so the
+  phone reboots every ~73 s (`persist.sys.boot.reason.history` = `reboot` every ~73 s).
+  A physical repower (battery out/in) does **not** fix this — the modified SPL is on eMMC.
+  **Fix:** restore `restore\splloader.bin` (SHA-256 `735d2b7e…`) to both `mmcblk0boot0` and
+  `mmcblk0boot1`, and `restore\boot_b.img` to `boot_b` (commands and hash checks in section 2 step 6
+  and section 4). After the stock SPL is back, the same `UNISOCWATCHDOG_MESSAGE_TIMER30` event fires
+  every 30 s without any freeze and the phone runs stably (root/Magisk is unaffected).
+  Modified SPL signature (for diagnosis): first 256 KiB of `mmcblk0boot0` differs from stock in
+  code regions around `0xa048..0xa3a3` and `0xdd00..0xdd2b` (same patch layout as the experimental
+  `spl-emmc-force-*` builds). Stock SPL header starts with `DHTB 01 00 00 00 3d 67 67 9a …`.
 - `Vol Down + Power` at power-on = bootloader **fastboot** (U-Boot mode 5);
   `Vol Up + Power` = **recovery** (mode 4). `adb reboot autodloader` enters the U-Boot
   AutoD downloader (SPRD4:AutoD, COM port `1782:4D00`).
