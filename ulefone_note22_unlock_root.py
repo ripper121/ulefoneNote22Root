@@ -90,6 +90,10 @@ UNLOCK_SPL_SHA256 = "9d6a03c659e0ab8c933988607703b7d569860821e815bbcb235d3b9eae6
 STOCK_CHAIN_SPL_IMAGE = HERE / "unlock_work" / "u-boot-spl-16k-sign.bin"
 STOCK_CHAIN_SPL_SHA256 = "46d58801ec98ec5c1ef7c856510686421006ded07a9abf172300da929b026a5e"
 SPD_DUMP_TOOL = HERE / "cve" / "itel_vision_3" / "spd_dump.exe"
+# spd_dump loads this helper from its working directory for the BootROM (SPRD3) exploit;
+# without it the FDL1 stage is skipped and the upload fails with CHECK_BAUD FAIL.
+CUSTOM_EXEC_FILE = SPD_DUMP_TOOL.parent / "custom_exec_no_verify_4ee8.bin"
+CUSTOM_EXEC_SHA256 = "a06838f71a2e938f4abb66cd80b1ef7992640db8d939d81c093fb60b83849cd9"
 
 
 class ScriptError(RuntimeError):
@@ -407,9 +411,15 @@ def autod_write_jobs(adb, serial, jobs, reset=True, start_autod=True):
 
 
 def run_spd_dump(payload_path, wait_s, log_path, timeout=180, settle_s=8):
-    """Chainload a payload from BootROM SPRD3 with spd_dump and log its output."""
+    """Chainload a payload from BootROM SPRD3 with spd_dump and log its output.
+
+    spd_dump must run with its working directory containing custom_exec_no_verify_4ee8.bin
+    (same folder as spd_dump.exe here), otherwise the SPRD3 BootROM exploit is skipped.
+    """
     if not SPD_DUMP_TOOL.exists():
         raise ScriptError(f"spd_dump.exe not found: {SPD_DUMP_TOOL}")
+    _require_artifact(CUSTOM_EXEC_FILE, CUSTOM_EXEC_SHA256,
+                      r"cve\itel_vision_3\custom_exec_no_verify_4ee8.bin")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [str(SPD_DUMP_TOOL), "--wait", str(wait_s), "--verbose", "1", "fdl", str(payload_path), "0x5000"]
     print(f"  running: spd_dump --wait {wait_s} --verbose 1 fdl {payload_path.name} 0x5000")
@@ -451,15 +461,22 @@ def run_spd_dump(payload_path, wait_s, log_path, timeout=180, settle_s=8):
     return text
 
 
+def adb_state(adb, serial):
+    """Exact adb state for the serial (device, recovery, unauthorized, ...) or None."""
+    return dict(adb_devices(adb)).get(serial)
+
+
 def wait_for_mode(adb, fastboot, serial, timeout=180):
-    """Wait until the phone shows up in fastboot, ADB or AutoD mode; returns the mode or None."""
+    """Wait until the phone shows up; returns 'fastboot', 'adb', 'recovery', 'autod' or None."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if serial in fastboot_devices(fastboot):
             return "fastboot"
-        entries = dict(adb_devices(adb))
-        if entries.get(serial) in ("device", "recovery", "sideload"):
+        state = adb_state(adb, serial)
+        if state == "device":
             return "adb"
+        if state in ("recovery", "sideload"):
+            return "recovery"
         try:
             from serial.tools import list_ports
             if any(p.vid == 0x1782 and p.pid == 0x4D00 for p in list_ports.comports()):
@@ -468,6 +485,30 @@ def wait_for_mode(adb, fastboot, serial, timeout=180):
             pass
         time.sleep(1)
     return None
+
+
+def wait_for_adb_authorized_prompt(adb, serial, timeout=900):
+    """Wait for Android ADB in 'device' state, printing setup/USB-debugging reminders."""
+    deadline = time.monotonic() + timeout
+    last_note = 0.0
+    while time.monotonic() < deadline:
+        state = adb_state(adb, serial)
+        if state == "device":
+            return True
+        now = time.monotonic()
+        if now - last_note >= 25:
+            last_note = now
+            if state == "unauthorized":
+                print("  [waiting] ADB is unauthorized: accept 'Allow USB debugging' on the phone "
+                      "(complete the setup wizard first, then enable Developer options -> USB debugging).",
+                      flush=True)
+            elif state in ("recovery", "sideload"):
+                print(f"  [waiting] phone is in {state} mode; it needs to boot fresh Android first.", flush=True)
+            else:
+                print(f"  [waiting] adb state={state!r}; waiting for Android with USB debugging authorized...",
+                      flush=True)
+        time.sleep(2)
+    return False
 
 
 def wipe_userdata_fastboot(fastboot, serial):
@@ -513,24 +554,22 @@ def restore_stock_boot_chain_via_autod(adb, serial, already_autod=False, attempt
 
 
 def wipe_userdata_via_fastboot(adb, fastboot, serial):
-    """With the stock SPL restored, enter fastboot from Android (or via keys) and wipe user data."""
-    mode = wait_for_mode(adb, fastboot, serial, timeout=180)
-    if mode == "adb":
+    """With the stock SPL in eMMC, enter fastboot from Android (or via keys) and wipe user data."""
+    if wait_for_adb(adb, serial, timeout=180):
         print("Rebooting to fastboot to wipe userdata/metadata...")
         run([adb, "-s", serial, "reboot", "bootloader"], timeout=30)
-        if not wait_for_fastboot(fastboot, serial, timeout=90):
-            print("  fastboot did not appear automatically; hold Volume Down + Power until fastboot appears.")
-            _prompt_pause("Press Enter when the fastboot screen is visible.")
-            if not wait_for_fastboot(fastboot, serial, timeout=90):
-                raise ScriptError("fastboot device did not appear for the userdata wipe")
-    elif mode == "fastboot":
-        pass
+        if wait_for_fastboot(fastboot, serial, timeout=90):
+            wipe_userdata_fastboot(fastboot, serial)
+            print("Rebooting from fastboot...")
+            run([fastboot, "-s", serial, "reboot"], timeout=30)
+            return
+        print("  fastboot did not appear automatically.")
     else:
-        print("  Phone did not come up on ADB/fastboot automatically.")
-        print("  Hold Volume Down + Power until the fastboot screen appears (stock SPL is already restored).")
-        _prompt_pause("Press Enter when the fastboot screen is visible.")
-        if not wait_for_fastboot(fastboot, serial, timeout=90):
-            raise ScriptError("fastboot device did not appear for the userdata wipe")
+        print("  Phone did not come up on Android ADB.")
+    print("  Hold Volume Down + Power (plug USB if needed) until the fastboot screen appears.")
+    _prompt_pause("Press Enter when the fastboot screen is visible.")
+    if not wait_for_fastboot(fastboot, serial, timeout=90):
+        raise ScriptError("fastboot device did not appear for the userdata wipe")
     wipe_userdata_fastboot(fastboot, serial)
     print("Rebooting from fastboot...")
     run([fastboot, "-s", serial, "reboot"], timeout=30)
@@ -540,11 +579,10 @@ def unlock_bootloader(adb, fastboot, serial, assume_yes):
     """Bootloader unlock via the custom SPL/cboot exploit chain (see manual section 2)."""
     print("\n=== Bootloader unlock (custom SPL/cboot exploit chain) ===")
     print("This procedure ERASES ALL USER DATA and will:")
-    print("  1. stage fdl2-cboot in boot_b (AutoD, verified readback)")
-    print("  2. erase splloader + splloader_bak -> phone lands in BootROM SPRD3")
-    print("  3. chainload the custom unlock SPL from BootROM (writes the unlock marker to miscdata@0x2000)")
-    print("  4. chainload the stock SPL so the phone can boot again")
-    print("  5. wipe userdata/metadata and restore stock splloader, splloader_bak, boot_b via AutoD")
+    print("  1. AutoD: stage fdl2-cboot in boot_b and erase splloader + splloader_bak -> BootROM SPRD3")
+    print("  2. BootROM chainload of the custom unlock SPL (writes the unlock marker to miscdata@0x2000)")
+    print("  3. BootROM chainload of the stock SPL so the phone can boot again")
+    print("  4. wipe userdata/metadata and restore stock splloader, splloader_bak, boot_b via AutoD")
     print("You will be asked to perform USB/power-button steps at the right moments.")
     if not assume_yes:
         if not _isatty():
@@ -562,6 +600,7 @@ def unlock_bootloader(adb, fastboot, serial, assume_yes):
         (STOCK_SPL_IMAGE, EXPECTED_SPL_SHA256, r"restore\splloader.bin"),
         (STOCK_SPL_BAK_IMAGE, EXPECTED_SPL_SHA256, r"restore\splloader_bak.bin"),
         (STOCK_BOOT_B_IMAGE, EXPECTED_BOOT_B_SHA256, r"restore\boot_b.img"),
+        (CUSTOM_EXEC_FILE, CUSTOM_EXEC_SHA256, r"cve\itel_vision_3\custom_exec_no_verify_4ee8.bin"),
     ):
         _require_artifact(path, sha, label)
     if not SPD_DUMP_TOOL.exists():
@@ -570,6 +609,8 @@ def unlock_bootloader(adb, fastboot, serial, assume_yes):
     log_dir = Path.cwd() / ("ulefone-note22-unlock-logs-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
     log_dir.mkdir(parents=True, exist_ok=True)
     print(f"Logs: {log_dir}")
+    zero_file = log_dir / "zeros-256k.bin"
+    zero_file.write_bytes(bytes(256 * 1024))
 
     def bootrom_prompt():
         print("Put the phone into BootROM SPRD3 (black screen, USB device 1782:4D00):")
@@ -578,23 +619,40 @@ def unlock_bootloader(adb, fastboot, serial, assume_yes):
         print("  3. wait ~3 s")
         print("  4. hold Volume Down only, plug the USB cable back in, keep holding ~3 s")
 
-    # Step 1 - stage fdl2-cboot in boot_b
-    print("\n--- Step 1/5: staging fdl2-cboot in boot_b (AutoD) ---")
-    autod_write_jobs(adb, serial, [("boot_b", CBOOT_STAGE_IMAGE)], reset=True)
-    print("Waiting for Android to come back...")
-    if not wait_for_adb(adb, serial, timeout=240):
-        raise ScriptError("phone did not return to Android after staging boot_b; reconnect it and re-run")
-    time.sleep(3)
+    def chainload_stock(tag):
+        bootrom_prompt()
+        _prompt_pause(
+            f"Power-cycle into BootROM SPRD3 as described, then press Enter for the stock SPL chainload ({tag})."
+        )
+        run_spd_dump(STOCK_CHAIN_SPL_IMAGE, wait_s=30, log_path=log_dir / f"stock-spl-chainload-{tag}.log")
+        print("Waiting for the phone to re-enumerate (fastboot / Recovery / ADB / AutoD)...")
+        found = wait_for_mode(adb, fastboot, serial, timeout=180)
+        print(f"Detected mode: {found or 'none'}")
+        return found
 
-    # Step 2 - erase SPL
-    print("\n--- Step 2/5: erasing splloader + splloader_bak (AutoD) ---")
-    print("After this the eMMC SPL is gone: the phone will show a black screen and enumerate in BootROM SPRD3.")
-    zero_file = log_dir / "zeros-256k.bin"
-    zero_file.write_bytes(bytes(256 * 1024))
-    autod_write_jobs(adb, serial, [("splloader", zero_file), ("splloader_bak", zero_file)], reset=True)
+    def recovery_wipe_instructions():
+        print("The unlock invalidated the old userdata encryption keys (Recovery reports")
+        print("init_user0_failed / 'Need to Wipe userdata'), so Android cannot boot until userdata is wiped.")
+        print("On this build holding Volume Down at boot enters Android Recovery (not fastboot):")
+        print("  1. unplug USB, hold Power ~15 s, release")
+        print("  2. hold Volume Down while pressing Power briefly; keep Volume Down held until Recovery appears")
+        print("  3. in the Recovery menu (Volume keys move, Power selects): Wipe data/factory reset -> confirm")
+        print("  4. the eMMC SPL is still erased, so the phone lands in BootROM SPRD3 on the next reset;")
+        print("     the script will chainload the stock SPL again so fresh Android boots.")
 
-    # Step 3 - chainload the custom unlock SPL
-    print("\n--- Step 3/5: chainload the custom unlock SPL from BootROM SPRD3 ---")
+    # Step 1 - one AutoD session: stage fdl2-cboot in boot_b, then erase both SPL copies
+    print("\n--- Step 1/4: AutoD: stage fdl2-cboot in boot_b + erase splloader/splloader_bak ---")
+    autod_write_jobs(
+        adb, serial,
+        [("boot_b", CBOOT_STAGE_IMAGE),
+         ("splloader", zero_file),
+         ("splloader_bak", zero_file)],
+        reset=True,
+    )
+    print("The eMMC SPL is now erased: the phone shows a black screen and enumerates in BootROM SPRD3.")
+
+    # Step 2 - chainload the custom unlock SPL
+    print("\n--- Step 2/4: chainload the custom unlock SPL from BootROM SPRD3 ---")
     for attempt in (1, 2, 3):
         bootrom_prompt()
         _prompt_pause("Ready to run the unlock chainload?")
@@ -608,53 +666,68 @@ def unlock_bootloader(adb, fastboot, serial, assume_yes):
             "Re-run the script or follow manual section 2 from step 3."
         )
 
-    # Step 4 - chainload the stock SPL
-    print("\n--- Step 4/5: chainload the stock SPL so the phone boots again ---")
-    bootrom_prompt()
-    _prompt_pause("Power-cycle into BootROM SPRD3 as described, then press Enter for the stock SPL chainload.")
-    run_spd_dump(STOCK_CHAIN_SPL_IMAGE, wait_s=30, log_path=log_dir / "stock-spl-chainload.log")
-    print("Waiting for the phone to re-enumerate (fastboot / ADB / AutoD)...")
-    mode = wait_for_mode(adb, fastboot, serial, timeout=180)
-    print(f"Detected mode: {mode or 'none'}")
+    # Step 3 - chainload the stock SPL
+    print("\n--- Step 3/4: chainload the stock SPL so the phone can boot again ---")
+    mode = chainload_stock("1")
 
-    # Step 5 - restore stock boot chain (AutoD) + wipe userdata
-    print("\n--- Step 5/5: restore stock splloader/splloader_bak/boot_b and wipe userdata ---")
-    if mode == "fastboot":
-        # Phone is in U-Boot fastboot (chainloaded stock SPL in RAM, eMMC SPL still erased).
-        wipe_userdata_fastboot(fastboot, serial)
-        print("Wipe done. Rebooting: the eMMC SPL is still erased, so the phone lands in BootROM SPRD3.")
-        run([fastboot, "-s", serial, "reboot"], timeout=30)
-        time.sleep(5)
-        bootrom_prompt()
-        _prompt_pause("Phone is in BootROM SPRD3. Press Enter to chainload the stock SPL again so Android boots fresh.")
-        run_spd_dump(STOCK_CHAIN_SPL_IMAGE, wait_s=30, log_path=log_dir / "stock-spl-chainload-2.log")
-        print("Waiting for fresh Android to boot (complete the setup wizard and accept the USB debugging prompt)...")
-        if not wait_for_adb(adb, serial, timeout=600):
-            raise ScriptError(
-                "phone did not come up on ADB after the fresh boot. Complete the setup wizard, enable "
-                "Developer options -> USB debugging, accept the prompt, then run: "
-                "python ulefone_note22_unlock_root.py --repair-boot-chain"
-            )
-        restore_stock_boot_chain_via_autod(adb, serial)
-        print("Stock boot chain restored via AutoD. Waiting for Android...")
-        wait_for_adb(adb, serial, timeout=300)
-    elif mode in ("adb", "autod"):
-        if mode == "adb":
-            restore_stock_boot_chain_via_autod(adb, serial, already_autod=False)
-        else:
-            restore_stock_boot_chain_via_autod(adb, serial, already_autod=True)
+    # Step 4 - wipe userdata and restore the stock boot chain
+    print("\n--- Step 4/4: wipe userdata + restore stock splloader/splloader_bak/boot_b ---")
+    if mode in ("adb", "autod"):
+        # Android is reachable (or AutoD already): restore the stock boot chain first.
+        restore_stock_boot_chain_via_autod(adb, serial, already_autod=(mode == "autod"))
         print("Stock boot chain restored via AutoD. Waiting for Android...")
         wait_for_adb(adb, serial, timeout=300)
         if boot_chain_hashes(adb, serial) is not None:
             check_boot_chain(adb, serial)
         wipe_userdata_via_fastboot(adb, fastboot, serial)
     else:
-        raise ScriptError(
-            "phone did not re-enumerate after the stock SPL chainload. The eMMC SPL is erased. "
-            "Put the phone into BootROM SPRD3 and re-run the script, or follow manual section 2/4."
-        )
+        if mode == "fastboot":
+            print("The phone is in fastboot (stock SPL chainloaded in RAM; the eMMC SPL is still erased).")
+            wipe_userdata_fastboot(fastboot, serial)
+            print("Wipe done. Rebooting: the eMMC SPL is still erased, so the phone lands in BootROM SPRD3.")
+            run([fastboot, "-s", serial, "reboot"], timeout=30)
+            time.sleep(5)
+        else:  # recovery or none
+            if mode == "recovery":
+                print("Android Recovery is up (ADB shows the 'recovery' state).")
+            else:
+                print("The phone did not appear on ADB/fastboot after the stock SPL chainload.")
+            recovery_wipe_instructions()
+            _prompt_pause(
+                "Complete the wipe in Recovery, then power the phone off so it can be put into "
+                "BootROM SPRD3 for the stock SPL chainload."
+            )
+        # Chainload the stock SPL again so fresh Android boots from RAM
+        mode2 = chainload_stock("2")
+        if mode2 not in ("adb", "autod"):
+            raise ScriptError(
+                f"phone did not boot fresh Android after the second stock SPL chainload (mode={mode2!r}). "
+                "If Recovery is shown, complete 'Wipe data/factory reset' and re-run the script; "
+                "if it is in BootROM, re-run the script and follow the prompts."
+            )
+        if mode2 == "autod":
+            restore_stock_boot_chain_via_autod(adb, serial, already_autod=True)
+            wait_for_adb(adb, serial, timeout=300)
+        else:
+            print("Fresh Android is booting (userdata wiped).")
+            print("On the phone: complete the setup wizard, enable Developer options -> USB debugging,")
+            print("and accept the 'Allow USB debugging' prompt for this PC.")
+            print("Do NOT reboot the phone until this script finishes restoring the eMMC SPL.")
+            if not wait_for_adb_authorized_prompt(adb, serial, timeout=900):
+                raise ScriptError(
+                    "phone did not come up on authorized ADB. The eMMC SPL/boot_b are still not restored: "
+                    "keep the phone powered, complete the setup wizard, enable USB debugging, accept the prompt, "
+                    "then run: python ulefone_note22_unlock_root.py --skip-backup   (the script checks the boot chain)"
+                )
+            restore_stock_boot_chain_via_autod(adb, serial)
+            print("Stock boot chain restored via AutoD. Waiting for Android...")
+            wait_for_adb(adb, serial, timeout=300)
 
-    print("Unlock finished: the phone reboots with a fresh (wiped) userdata.")
+    if adb_state(adb, serial) == "device":
+        locked = adb_getprop(adb, serial, "ro.boot.flash.locked")
+        vb = adb_getprop(adb, serial, "ro.boot.verifiedbootstate")
+        print(f"Boot state: ro.boot.flash.locked={locked!r} ro.boot.verifiedbootstate={vb!r}")
+    print("Unlock finished: userdata is wiped and the phone boots with the stock eMMC boot chain.")
     print("Complete the Android setup wizard, enable Developer options -> USB debugging and accept")
     print("the USB debugging prompt, then run:")
     print("  python ulefone_note22_unlock_root.py --skip-backup    (root with Magisk via fastbootd)")

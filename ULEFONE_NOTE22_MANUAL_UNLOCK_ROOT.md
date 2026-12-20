@@ -140,18 +140,31 @@ Outline of the unlock as executed (do the backup in section 1b first!):
    are rejected by the secure-image check — that is why `boot_b` is used as staging.)
 2. Write zeros to `splloader` and `splloader_bak` via AutoD, reset → phone lands in
    **BootROM SPRD3** (`SPRD U2S Diag`, COM port `1782:4D00`, black screen).
+   Steps 1 and 2 can be done in **one AutoD session** (`autod_write_multi.py boot_b=… splloader=zeros splloader_bak=zeros`),
+   as the script does — no Android reboot between them is required, and the phone goes straight to BootROM.
 3. Chainload the custom SPL `spl-load-cboot-boot_b.bin` (59,908 B, DHTB hash recomputed,
    `uboot` partition-name strings replaced with `boot_b`) from BootROM SPRD3:
    `spd_dump --wait 10 --verbose 1 fdl .\spl-load-cboot-boot_b.bin 0x5000`
    → SPL loads staged `fdl2-cboot` from `boot_b` → `set_lock_status(1)` writes the unlock
    marker to `miscdata@0x2000` → screen shows `INFO: LOCK FLAG IS : UNLOCK!!!`.
 4. Power cycle → still BootROM (eMMC SPL erased) → chainload the stock signed SPL
-   `u-boot-spl-16k-sign.bin` (from the 12-15 backup) → stock U-Boot boots.
+   `u-boot-spl-16k-sign.bin` (from the 12-15 backup) → stock U-Boot boots (from RAM; the eMMC
+   SPL is still zeroed until step 5's AutoD restore).
 5. The unlock invalidates the old userdata encryption keys (recovery reports
-   `init_user0_failed` / "Need to Wipe userdata"). Wipe userdata/metadata
-   (`fastboot erase userdata`, `fastboot erase metadata`, or Recovery factory reset),
-   then restore stock `splloader`, `splloader_bak` and `boot_b` from the backup via AutoD
-   (exact command in the block below) and **verify the restore**.
+   `init_user0_failed` / "Need to Wipe userdata"), so Android usually lands in **Android
+   Recovery** or does not reach ADB at all:
+   - On this build holding **Volume Down at boot enters Android Recovery** (not fastboot);
+     fastboot is reached by holding **Volume Down + Power** until `Fastboot mode`, or via
+     `adb reboot bootloader` from Recovery (Recovery ADB works; a `recovery` ADB device).
+   - Wipe userdata/metadata: Recovery menu `Wipe data/factory reset`, or
+     `fastboot erase userdata` + `fastboot erase metadata`.
+   - Because the eMMC SPL is still erased, the next reset lands in BootROM SPRD3: chainload
+     the stock SPL again so fresh (wiped) Android boots from RAM.
+   - Complete the setup wizard, enable Developer options → USB debugging, accept the ADB
+     prompt, then restore stock `splloader`, `splloader_bak` and `boot_b` from the backup via
+     AutoD (exact command in the block below) and **verify the restore**.
+   - If Android is reachable on ADB right after step 4, restore the boot chain first and wipe
+     via `adb reboot bootloader` → `fastboot erase userdata` / `erase metadata` instead.
    > **Do not skip the SPL verification.** The AutoD `splloader` write can fail mid-way
    > (`SerialException` / `Reset failed ... ClearCommError`). If it does, a patched/experimental
    > SPL stays in eMMC and Android boots into a ~73 s reboot loop (see section 5).
@@ -202,7 +215,8 @@ Paths are relative to the 2026-12-19 unlock work folder (`exploit_dev\`, `unlock
 | `exploit_dev\spl-load-cboot-boot_b.bin` — custom SPL (loads `boot_b` via `fdl2-cboot`) | 59,908 | `9D6A03C659E0AB8C933988607703B7D569860821E815BBCB235D3B9EAE6881C5` |
 | `exploit_dev\hash_test\spl-unlock-hashfixed-trim.bin` — base hash-fixed patched SPL (verify calls NOPed + DHTB SHA-256 recomputed) | 59,908 | `05C24981F597EA70D9ECCCC44A4F9BF6E4A641B7B37CFFD23ED4437A0E15C8DE` |
 | `unlock_work\u-boot-spl-16k-sign.bin` — stock signed SPL (recovery chainload) | 59,908 | `46D58801EC98EC5C1EF7C856510686421006DED07A9ABF172300DA929B026A5E` |
-| `cve\itel_vision_3\spd_dump.exe` — use this copy (needs `Channel9.dll` next to it; for the `exec_addr` route run in a folder with `custom_exec_no_verify_4ee8.bin`) | 80,896 | — |
+| `cve\itel_vision_3\spd_dump.exe` + `Channel9.dll` + `Channel.ini` — use this copy | 80,896 | — |
+| `cve\itel_vision_3\custom_exec_no_verify_4ee8.bin` — BootROM SPRD3 exploit helper, **must be in spd_dump's working directory** (the script runs spd_dump with CWD = `cve\itel_vision_3`); without it the exploit is skipped and FDL1 fails with `CHECK_BAUD FAIL` | 128 | `a06838f71a2e938f4abb66cd80b1ef7992640db8d939d81c093fb60b83849cd9` |
 | `exploit_dev\autod_write_multi.py`, `autod_read_part.py`, `run_spd_poll.py`, `build_payloads.py` | — | — |
 
 Exact commands as used by the old session:

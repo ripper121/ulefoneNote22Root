@@ -22,7 +22,7 @@ device `GQ3295RW1`, tested firmware `GQ3295-RW1_EEA_V14`, Android 16 / API 36).
 | `Magisk-v31.1.apk` | Magisk app |
 | `exploit_dev/` | AutoD helper scripts + unlock payloads (custom hash-fixed SPL, staged `fdl2-cboot`) |
 | `unlock_work/u-boot-spl-16k-sign.bin` | Stock signed SPL for BootROM recovery chainload |
-| `cve/itel_vision_3/` | `spd_dump.exe` + DLLs used for the BootROM SPL chainload |
+| `cve/itel_vision_3/` | `spd_dump.exe`, `Channel9.dll`, `Channel.ini` + `custom_exec_no_verify_4ee8.bin` (BootROM SPRD3 exploit helper — must be in spd_dump's working directory; the script runs it there) |
 | `restore/` | Stock `splloader.bin`, `splloader_bak.bin`, `boot_b.img` — **must be restored and hash-verified after the unlock** (a failed SPL restore leaves a modified SPL in eMMC that causes a ~73 s reboot loop; see manual section 2 step 6 and section 5) |
 
 ## Quick start

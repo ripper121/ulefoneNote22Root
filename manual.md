@@ -46,18 +46,35 @@ fastboot (fastbootd)** — on a phone whose bootloader is **already unlocked**.
    - Skipped automatically if Magisk is already active; use `--skip-backup` to skip.
 3. **Bootloader unlock** — if `ro.boot.flash.locked` is `1` (locked), the script runs the manual
    §2 custom SPL/cboot exploit chain (it does NOT call `fastboot oem unlock` — that path fails):
+   - verifies the SHA-256 of every artifact first, including
+     `cve\itel_vision_3\custom_exec_no_verify_4ee8.bin` (required in `spd_dump`'s working
+     directory for the SPRD3 BootROM exploit — without it FDL1 fails with `CHECK_BAUD FAIL`)
    - asks you to type `UNLOCK` (all user data is erased; `--yes` skips only this confirmation)
-   - AutoD: writes `exploit_dev\hash_test\fdl2-cboot-for-boot_b.bin` to `boot_b` (verified readback)
-   - AutoD: writes zeros to `splloader` and `splloader_bak` → phone falls into BootROM SPRD3
+   - **one** AutoD session: writes `exploit_dev\hash_test\fdl2-cboot-for-boot_b.bin` to `boot_b`,
+     then zeros to `splloader` and `splloader_bak` (each readback-verified) → phone falls into
+     BootROM SPRD3 (black screen, `1782:4D00`; no Android reboot in between)
    - prompts you for the physical BootROM sequence (unplug USB → hold Power ~15 s → release →
      wait ~3 s → hold Volume Down + plug USB → hold ~3 s), then chainloads
      `exploit_dev\spl-load-cboot-boot_b.bin` with `spd_dump`; you confirm the screen shows
      `INFO: LOCK FLAG IS : UNLOCK!!!`
-   - prompts for BootROM again and chainloads `unlock_work\u-boot-spl-16k-sign.bin` (stock SPL)
-   - wipes `userdata` + `metadata` via fastboot and restores stock `splloader`, `splloader_bak`,
-     `boot_b` via AutoD (verified readback)
-   - the script then stops: complete the Android setup wizard, enable USB debugging and re-run
-     with `--skip-backup` to root. Logs go to `.\ulefone-note22-unlock-logs-<timestamp>\`.
+   - prompts for BootROM again and chainloads `unlock_work\u-boot-spl-16k-sign.bin` (stock SPL).
+     The unlock invalidated the old userdata encryption keys (`init_user0_failed`), so Android
+     usually lands in **Android Recovery** ("Can't load Android system / Need to Wipe userdata")
+     or does not come up on ADB at all:
+       - on this build **holding Volume Down at boot enters Android Recovery** (not fastboot);
+         fastboot is reached with Volume Down + Power or `adb reboot bootloader` from Recovery
+       - if Recovery is up: do `Wipe data/factory reset` from the menu; if fastboot is up the
+         script runs `fastboot erase userdata` + `erase metadata` itself
+       - because the eMMC SPL is still erased, power-cycle to BootROM and the script chainloads
+         the stock SPL a second time so fresh Android boots (from RAM)
+       - complete the setup wizard on the phone, enable Developer options → USB debugging and
+         accept the ADB prompt (the script waits and reminds you; do not reboot until it finishes)
+   - restores stock `splloader`, `splloader_bak`, `boot_b` via AutoD (readback-verified, retried
+     on failure) and checks `ro.boot.flash.locked`/`verifiedbootstate`
+   - if Android was already reachable on ADB right after the stock SPL chainload, the script
+     restores the boot chain first and wipes via fastboot instead
+   - the script then stops: re-run with `--skip-backup` to root.
+     Logs go to `.\ulefone-note22-unlock-logs-<timestamp>\`.
 4. **Root (Magisk)** — if unlocked and not yet rooted:
    - installs the Magisk APK (`adb install -r`)
    - `adb reboot fastboot` → waits for **userspace fastboot** (`fastboot getvar is-userspace` = yes)
@@ -156,7 +173,12 @@ python ulefone_note22_unlock_root.py --repair-boot-chain
 | `pyserial is required for the AutoD backup` | `pip install pyserial`. |
 | `AutoD download device (VID 1782:4D00) did not appear` | `adb reboot autodloader` failed to enter AutoD; retry / power-cycle the phone. |
 | `not enough free disk space for the full eMMC backup` | Free ~33 GiB, or use `--no-full-backup`. |
-| `This phone is LOCKED, and the Ulefone Note 22 bootloader is NOT unlocked by fastboot oem unlock` | Unlock first (manual §2), then re-run. |
+| `spd_dump did not report 'EXEC FDL1'` / log shows `CHECK_BAUD FAIL` at FDL1 | `cve\itel_vision_3\custom_exec_no_verify_4ee8.bin` must exist next to `spd_dump.exe` (it is in the repo; the script hash-checks it) and the phone must be in a fresh BootROM SPRD3 session. `CHECK_BAUD FAIL` *after* `EXEC FDL1` is expected for the SPL chainloads. Re-enter BootROM and retry. |
+| `unlock marker not confirmed after 3 attempts` | The screen must show `INFO: LOCK FLAG IS : UNLOCK!!!`; if not, re-enter BootROM (unplug USB → Power 15 s → Volume Down + plug USB) and re-run. The eMMC SPL is already erased, so the phone stays in BootROM. |
+| Phone boots to Android Recovery: `Can't load Android system` / `Need to Wipe userdata` (`init_user0_failed`) | Expected after unlock — the old userdata encryption keys are invalidated. On this build **Volume Down at boot enters Android Recovery** (not fastboot). Do `Wipe data/factory reset` from the menu (or `adb reboot bootloader` from Recovery → `fastboot erase userdata`/`erase metadata`). The eMMC SPL is still erased at this point — power-cycle to BootROM and let the script chainload the stock SPL again. |
+| Phone stuck in BootROM black screen after wipe / reboot (`eMMC SPL` not yet restored) | The eMMC SPL is only restored at the end of the unlock (AutoD). Put the phone in BootROM SPRD3 and run the stock-SPL chainload again (the script does this automatically in its flow, or run a second pass of the script). |
+| Holding Volume Down boots Recovery, not fastboot | Known for this build. Fastboot: hold **Volume Down + Power** until `Fastboot mode` appears, or from Recovery/Android run `adb reboot bootloader`. |
+| `phone did not come up on authorized ADB` after the fresh boot | Complete the Android setup wizard, enable Developer options → USB debugging, accept `Allow USB debugging`. Do not reboot until `boot-chain` restore finishes (eMMC SPL still erased). |
 | `device did not enter userspace fastboot (fastbootd)` | Make sure Android boots normally, then retry; `adb reboot fastboot` must show `is-userspace: yes`. |
 | `magiskd is not running after boot - root check failed` | Check the Magisk app / image matches the firmware build. |
 | `bootloader still locked after unlock` / `flash.locked` | Device not actually unlocked. |

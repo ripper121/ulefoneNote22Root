@@ -21,6 +21,7 @@ exploit_dev\                           AutoD helpers + unlock payloads
   hash_test\spl-unlock-hashfixed-trim.bin  base hash-fixed patched SPL
 unlock_work\u-boot-spl-16k-sign.bin    stock signed SPL (recovery chainload from BootROM)
 cve\itel_vision_3\spd_dump.exe (+ Channel9.dll, Channel.ini)  BootROM fdl loader tool
+cve\itel_vision_3\custom_exec_no_verify_4ee8.bin  BootROM SPRD3 exploit helper (must be in spd_dump CWD)
 restore\                               stock restore images for AutoD (splloader, splloader_bak, boot_b)
 
 Notes
@@ -33,6 +34,11 @@ Notes
   wiped, and stock splloader/splloader_bak/boot_b are restored via AutoD with readback verify.
   Unlock wipes all data; after it the script stops - finish the Android setup, re-enable USB
   debugging and re-run with --skip-backup to root.
+  After the first stock-SPL chainload Android usually lands in Recovery ("Can't load Android
+  system / Need to Wipe userdata", init_user0_failed): on this build holding Volume Down at
+  boot enters Recovery (fastboot = Volume Down + Power or 'adb reboot bootloader' from
+  Recovery). Do 'Wipe data/factory reset'; the eMMC SPL is still erased, so the script then
+  chainloads the stock SPL from BootROM a second time so fresh Android boots.
 - ALWAYS restore and hash-verify stock splloader/splloader_bak and boot_b after the unlock (manual
   section 2 step 6). If the AutoD splloader write fails mid-way, a modified SPL stays in
   mmcblk0boot0/boot1 and Android boots into a ~73 s reboot loop (kernel freeze at ~47 s uptime).
