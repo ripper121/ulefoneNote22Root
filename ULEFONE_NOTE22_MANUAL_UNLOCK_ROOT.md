@@ -421,15 +421,34 @@ The full eMMC image (`emmc-user-area.img`) is the last-resort restore source.
 ## 6. One-shot script equivalent
 
 ```powershell
-python ulefone_note22_unlock_root.py --status   # model check + current lock/root state
-python ulefone_note22_unlock_root.py            # backup -> unlock -> root (interactive)
+python ulefone_note22_unlock_root.py --status   # model check + lock/root/boot-chain state
+python ulefone_note22_unlock_root.py            # backup -> unlock (if locked) -> root (interactive)
+python ulefone_note22_unlock_root.py --skip-backup   # root (or re-run) without the backup
+python ulefone_note22_unlock_root.py --repair-boot-chain   # restore stock SPL + boot_b from rooted Android
 ```
 
 The default run first performs the **full AutoD backup** (GPT + critical partitions + full
 31 GiB `emmc-user-area.img` + `splloader`, with `backup-manifest.json` SHA-256 list) to
-`.\ulefone-note22-backup-<timestamp>\`, then unlocks (if locked) and flashes the Magisk
-image through fastbootd.
+`.\ulefone-note22-backup-<timestamp>\`.
 
-Flags: `--serial`, `--image`, `--apk`, `--yes`, `--force` (allow other firmware build),
-`--adb`, `--fastboot`, `--backup-dir PATH`, `--skip-backup`, `--no-full-backup`,
-`--backup-only`.
+If the phone is **locked**, the script then runs the section 2 unlock chain interactively:
+AutoD stages `fdl2-cboot` in `boot_b` (verified readback), AutoD erases `splloader` +
+`splloader_bak`, the script prints the physical BootROM SPRD3 sequence (unplug USB → hold
+Power ~15 s → release → wait ~3 s → hold Volume Down + plug USB → hold ~3 s) and runs
+`spd_dump` to chainload `spl-load-cboot-boot_b.bin` (you confirm the screen shows
+`INFO: LOCK FLAG IS : UNLOCK!!!`), then chainloads `u-boot-spl-16k-sign.bin`, wipes
+`userdata`/`metadata` via fastboot and restores stock `splloader`/`splloader_bak`/`boot_b`
+via AutoD (readback-verified). Logs: `.\ulefone-note22-unlock-logs-<timestamp>\`.
+Because unlocking wipes userdata, the script stops there: complete the Android setup wizard,
+enable Developer options → USB debugging, accept the ADB prompt, then re-run with
+`--skip-backup` to flash Magisk via fastbootd.
+
+If the phone is already unlocked, the script flashes the Magisk image through fastbootd and
+verifies the stock boot chain (`spl_a`/`spl_b` first 256 KiB, `boot_b`; needs `adb shell su`).
+`--repair-boot-chain` writes `restore\splloader.bin` to both boot partitions and
+`restore\boot_b.img` to `boot_b` from rooted Android and re-verifies (fixes the ~73 s loop).
+
+Flags: `--serial`, `--image`, `--apk`, `--yes` (skip the `Type UNLOCK` data-wipe
+confirmation; physical prompts remain), `--force` (allow other firmware build), `--adb`,
+`--fastboot`, `--backup-dir PATH`, `--skip-backup`, `--no-full-backup`, `--backup-only`,
+`--repair-boot-chain`.

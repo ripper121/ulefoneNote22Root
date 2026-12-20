@@ -44,9 +44,20 @@ fastboot (fastbootd)** — on a phone whose bootloader is **already unlocked**.
    - resets, waits for Android to come back
    - Destination: `.\ulefone-note22-backup-<timestamp>\` (or `--backup-dir PATH`)
    - Skipped automatically if Magisk is already active; use `--skip-backup` to skip.
-3. **Bootloader check** — if `ro.boot.flash.locked` is `1` (locked), the script stops with an
-   explanation and a pointer to the unlock procedure in the manual. (It does NOT call
-   `fastboot oem unlock` — that path fails on this phone.)
+3. **Bootloader unlock** — if `ro.boot.flash.locked` is `1` (locked), the script runs the manual
+   §2 custom SPL/cboot exploit chain (it does NOT call `fastboot oem unlock` — that path fails):
+   - asks you to type `UNLOCK` (all user data is erased; `--yes` skips only this confirmation)
+   - AutoD: writes `exploit_dev\hash_test\fdl2-cboot-for-boot_b.bin` to `boot_b` (verified readback)
+   - AutoD: writes zeros to `splloader` and `splloader_bak` → phone falls into BootROM SPRD3
+   - prompts you for the physical BootROM sequence (unplug USB → hold Power ~15 s → release →
+     wait ~3 s → hold Volume Down + plug USB → hold ~3 s), then chainloads
+     `exploit_dev\spl-load-cboot-boot_b.bin` with `spd_dump`; you confirm the screen shows
+     `INFO: LOCK FLAG IS : UNLOCK!!!`
+   - prompts for BootROM again and chainloads `unlock_work\u-boot-spl-16k-sign.bin` (stock SPL)
+   - wipes `userdata` + `metadata` via fastboot and restores stock `splloader`, `splloader_bak`,
+     `boot_b` via AutoD (verified readback)
+   - the script then stops: complete the Android setup wizard, enable USB debugging and re-run
+     with `--skip-backup` to root. Logs go to `.\ulefone-note22-unlock-logs-<timestamp>\`.
 4. **Root (Magisk)** — if unlocked and not yet rooted:
    - installs the Magisk APK (`adb install -r`)
    - `adb reboot fastboot` → waits for **userspace fastboot** (`fastboot getvar is-userspace` = yes)
@@ -76,7 +87,7 @@ fastboot (fastbootd)** — on a phone whose bootloader is **already unlocked**.
 | `--fastboot PATH` | `PATH`, then Android SDK platform-tools | Path to `fastboot.exe`. |
 | `--image PATH` | `.\magisk_patched-31100_TLMS9.img` | Magisk-patched `init_boot` image to flash. |
 | `--apk PATH` | `.\Magisk-v31.1.apk` | Magisk app APK to install. |
-| `--yes` | off | Kept for compatibility; no effect (the script does not unlock). |
+| `--yes` | off | Skip the `Type UNLOCK` data-wipe confirmation for the bootloader unlock (the physical USB/power-key prompts still require you). |
 | `--force` | off | Allow a build fingerprint other than `GQ3295-RW1_EEA_V14` (use with a matching `--image`). |
 | `--backup-dir PATH` | `.\ulefone-note22-backup-<timestamp>` | Backup destination folder. |
 | `--skip-backup` | off | Skip the AutoD backup before rooting. |
@@ -93,8 +104,12 @@ Exit codes: `0` success · `1` error (`ERROR: ...` on stderr) · `130` Ctrl+C.
 # 1) Check the phone (no changes)
 python ulefone_note22_unlock_root.py --status
 
-# 2) Normal run on an unlocked phone: AutoD backup, then Magisk root via fastbootd
+# 2) Normal run: AutoD backup, then bootloader unlock if locked (interactive: physical
+#    BootROM key sequence + on-screen confirmation), then Magisk root via fastbootd.
+#    On a locked phone the run stops after the unlock + data wipe; finish the Android
+#    setup wizard, re-enable USB debugging, then run with --skip-backup to root.
 python ulefone_note22_unlock_root.py
+python ulefone_note22_unlock_root.py --skip-backup
 
 # 3) Backup only (quick: GPT + critical partitions, no 31 GiB image)
 python ulefone_note22_unlock_root.py --backup-only --no-full-backup
@@ -119,9 +134,11 @@ python ulefone_note22_unlock_root.py --repair-boot-chain
 
 ## What the script does NOT do
 
-- **Unlock the bootloader.** `fastboot oem unlock` returns `Unlock bootloader fail.` on a locked
-  Note 22. Use the custom SPL/cboot exploit in `ULEFONE_NOTE22_MANUAL_UNLOCK_ROOT.md` §2.
-- Wipe userdata / factory reset (the unlock procedure handles that separately).
+- **Use `fastboot oem unlock`.** It returns `Unlock bootloader fail.` on a locked Note 22. The
+  script performs the custom SPL/cboot unlock chain instead (manual §2), which needs the physical
+  USB/power-button steps at the prompts.
+- Root immediately after unlocking: unlocking wipes userdata, so the script stops after the unlock
+  and asks you to finish the setup wizard, re-enable USB debugging, then re-run with `--skip-backup`.
 - Flash through the bootloader's fastboot or AutoD write path (modified `init_boot` → U-Boot
   `secure_avb_verify_image` panic). Root flashing is done through **fastbootd** only.
 - `su` access for `adb shell`: after rooting, set **Magisk → Settings → Superuser access →

@@ -27,6 +27,12 @@ Notes
 -----
 - The bootloader is NOT unlocked with 'fastboot oem unlock' (it returns 'Unlock bootloader fail.').
   Unlock is the custom SPL/cboot exploit chain described in section 2 of the manual.
+  The script runs that chain interactively on a locked phone: AutoD stages fdl2-cboot into
+  boot_b and zeroes splloader/splloader_bak, spd_dump chainloads the custom SPL and then the
+  stock SPL from BootROM (physical USB/power key steps are prompted), userdata/metadata are
+  wiped, and stock splloader/splloader_bak/boot_b are restored via AutoD with readback verify.
+  Unlock wipes all data; after it the script stops - finish the Android setup, re-enable USB
+  debugging and re-run with --skip-backup to root.
 - ALWAYS restore and hash-verify stock splloader/splloader_bak and boot_b after the unlock (manual
   section 2 step 6). If the AutoD splloader write fails mid-way, a modified SPL stays in
   mmcblk0boot0/boot1 and Android boots into a ~73 s reboot loop (kernel freeze at ~47 s uptime).

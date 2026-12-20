@@ -30,12 +30,22 @@ device `GQ3295RW1`, tested firmware `GQ3295-RW1_EEA_V14`, Android 16 / API 36).
 1. Read section 2 of `ULEFONE_NOTE22_MANUAL_UNLOCK_ROOT.md`.
    The Note 22 bootloader is **not** unlocked with `fastboot oem unlock` (it returns
    `Unlock bootloader fail.`) — it is unlocked with the custom SPL/cboot exploit chain.
-2. Once the phone is unlocked (`ro.boot.flash.locked=0`, `verifiedbootstate=orange`):
+2. Connect the phone (USB debugging on) and run:
 
    ```powershell
    python ulefone_note22_unlock_root.py --status
    python ulefone_note22_unlock_root.py
    ```
+
+   On a **locked** phone the script performs the unlock chain interactively: AutoD stages
+   `fdl2-cboot` in `boot_b`, erases the eMMC SPL, then asks you for the physical BootROM SPRD3
+   steps (unplug USB → hold Power ~15 s → release → wait ~3 s → hold Volume Down + plug USB →
+   hold ~3 s) and runs `spd_dump` to chainload the custom SPL (confirm `INFO: LOCK FLAG IS :
+   UNLOCK!!!`) and then the stock SPL; it wipes `userdata`/`metadata` and restores stock
+   `splloader`/`splloader_bak`/`boot_b` via AutoD. Unlocking erases all user data; the script
+   stops after the unlock — complete the Android setup wizard, re-enable USB debugging and run
+   `python ulefone_note22_unlock_root.py --skip-backup` to root with Magisk via fastbootd.
+   An already-unlocked phone goes straight to the Magisk root step.
 
    `--status` (and the post-root check) verifies that the eMMC boot chain is stock (`spl_a`/`spl_b`,
    `boot_b`) when `adb shell su` is available. If it reports a mismatch, or the phone reboots every
