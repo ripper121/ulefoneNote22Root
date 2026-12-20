@@ -73,8 +73,11 @@ are not part of this repository.
 
 ## Disclaimer
 
-Use at your own risk. Unlocking/flashing can brick the device or lose data. Only use on a
-device you own.
+**Use at your own risk.** Everything here is provided "as is", without warranty of any kind.
+The authors are **not liable** for defective or bricked phones, boot loops, lost data, voided
+warranties, or any other direct or indirect damage arising from the use of these materials.
+Only use it on a device you own and only where unlocking is permitted.
+See [DISCLAIMER.md](DISCLAIMER.md) for the full disclaimer.
 
 ## License
 
