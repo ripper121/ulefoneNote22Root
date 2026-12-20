@@ -32,6 +32,8 @@ Notes
   mmcblk0boot0/boot1 and Android boots into a ~73 s reboot loop (kernel freeze at ~47 s uptime).
   Fix: write restore\splloader.bin to both mmcblk0boot0/mmcblk0boot1 (shasum 735d2b7e...) and
   restore\boot_b.img to boot_b (sha256 03fa529b...). Symptom details in manual section 5.
+  The script checks the boot chain in --status (needs adb shell su) and repairs it with:
+    python ulefone_note22_unlock_root.py --repair-boot-chain
 - Run the commands from this folder. The full eMMC backup (flash-readback-20261215-201226) and the
   research folder (~30 GB) are not included in this repo.
 - Requires: adb/fastboot on PATH, Python 3 with pyserial.

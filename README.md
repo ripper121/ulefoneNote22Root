@@ -37,6 +37,14 @@ device `GQ3295RW1`, tested firmware `GQ3295-RW1_EEA_V14`, Android 16 / API 36).
    python ulefone_note22_unlock_root.py
    ```
 
+   `--status` (and the post-root check) verifies that the eMMC boot chain is stock (`spl_a`/`spl_b`,
+   `boot_b`) when `adb shell su` is available. If it reports a mismatch, or the phone reboots every
+   ~73 s while Android runs, restore the stock boot chain from rooted Android:
+
+   ```powershell
+   python ulefone_note22_unlock_root.py --repair-boot-chain
+   ```
+
 3. Flags, examples and troubleshooting: see **`manual.md`**.
 
 ## How it works (short)

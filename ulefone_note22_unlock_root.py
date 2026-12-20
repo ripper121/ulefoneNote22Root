@@ -24,10 +24,17 @@ Verified workflow for Ulefone Note 22 "GQ3295RW1_EEA" on GQ3295-RW1_EEA_V14:
                     U-Boot's `secure_avb_verify_image()` on init_boot and PANIC on a
                     modified image; userspace fastbootd does not, so we flash there.
   5. Verify       : checks magiskd is running as root after reboot.
+  6. Boot chain   : after unlock/root, verifies that the eMMC boot chain was restored to stock
+                    (spl_a/spl_b = mmcblk0boot0/1 first 256 KiB, boot_b = stock boot image).
+                    A leftover modified/experimental SPL from a failed AutoD splloader restore
+                    causes a ~73 s reboot loop (kernel freezes ~47 s after start). Repair with
+                    --repair-boot-chain (writes restore\\splloader.bin + restore\\boot_b.img
+                    from rooted Android and re-verifies the hashes).
 
 Usage:
     python ulefone_note22_unlock_root.py --status
     python ulefone_note22_unlock_root.py --backup-only [--no-full-backup]
+    python ulefone_note22_unlock_root.py --repair-boot-chain
     python ulefone_note22_unlock_root.py [--serial SERIAL] [--image PATH] [--apk PATH] [--yes]
 """
 import argparse
@@ -63,6 +70,11 @@ DEFAULT_TOOLS_DIR = (
 DEFAULT_IMAGE = HERE / "magisk_patched-31100_TLMS9.img"
 DEFAULT_APK = HERE / "Magisk-v31.1.apk"
 EXPECTED_IMAGE_SHA256 = "07a405705395c059ae7ef89fe165701b797f849366096d54d1a9b555d5c64b80"
+# Stock post-unlock boot chain (from the pre-unlock V14 backup / restore\ folder).
+EXPECTED_SPL_SHA256 = "735d2b7e691ac936c23223ed22fb33d0733b23170246f3032951f9d85373b34b"
+EXPECTED_BOOT_B_SHA256 = "03fa529bda8595d164f27e9c0bc237480080240f8fa129dc1cb1e36580f969a8"
+STOCK_SPL_IMAGE = HERE / "restore" / "splloader.bin"
+STOCK_BOOT_B_IMAGE = HERE / "restore" / "boot_b.img"
 
 
 class ScriptError(RuntimeError):
@@ -256,6 +268,96 @@ def is_magisk_running(adb, serial):
     return rc == 0 and ("magiskd" in out)
 
 
+def adb_su_read_sha256(adb, serial, device_path, dd_args):
+    """sha256 of a device block-device region via adb shell root, or None when su is unavailable."""
+    cmd = f"dd if={device_path} {dd_args} 2>/dev/null | sha256sum"
+    rc, out = run([adb, "-s", serial, "shell", "su", "-c", cmd], timeout=90)
+    if rc != 0:
+        return None
+    m = re.search(r"\b([0-9a-fA-F]{64})\b", out or "")
+    return m.group(1).lower() if m else None
+
+
+def boot_chain_hashes(adb, serial):
+    """Return {spl_a, spl_b, boot_b} sha256 values, or None if adb shell root is unavailable."""
+    spl_a = adb_su_read_sha256(adb, serial, "/dev/block/mmcblk0boot0", "bs=262144 count=1")
+    if spl_a is None:
+        return None
+    spl_b = adb_su_read_sha256(adb, serial, "/dev/block/mmcblk0boot1", "bs=262144 count=1")
+    boot_b = adb_su_read_sha256(adb, serial, "/dev/block/by-name/boot_b", "bs=1048576")
+    return {"spl_a": spl_a, "spl_b": spl_b, "boot_b": boot_b}
+
+
+def check_boot_chain(adb, serial, quiet_if_unavailable=False):
+    """Verify the eMMC boot chain is stock. Returns True (OK), False (mismatch) or None (unknown)."""
+    hashes = boot_chain_hashes(adb, serial)
+    if hashes is None:
+        if not quiet_if_unavailable:
+            print("Boot-chain check: SKIPPED (adb shell root/su not available).")
+            print("  Enable Magisk -> Settings -> Superuser access -> 'Apps and ADB' and re-run,")
+            print("  or verify spl_a/spl_b/boot_b hashes as in the manual section 2 step 6.")
+        return None
+    ok = True
+    for label, actual, expected in (("spl_a", hashes.get("spl_a"), EXPECTED_SPL_SHA256),
+                                    ("spl_b", hashes.get("spl_b"), EXPECTED_SPL_SHA256),
+                                    ("boot_b", hashes.get("boot_b"), EXPECTED_BOOT_B_SHA256)):
+        if actual == expected:
+            print(f"Boot chain {label}: OK (stock, sha256 {expected[:16]}...)")
+        else:
+            ok = False
+            print(f"Boot chain {label}: MISMATCH (got {str(actual)[:16]}..., expected {expected[:16]}...)")
+    if not ok:
+        print("  [warn] eMMC boot chain is NOT stock. A leftover modified/experimental SPL in spl_a/spl_b")
+        print("         causes a ~73 s reboot loop (kernel freezes ~47 s after kernel start), and boot_b")
+        print("         may still hold the staged DHTB exploit payload. Repair with:")
+        print("           python ulefone_note22_unlock_root.py --repair-boot-chain")
+    return ok
+
+
+def repair_boot_chain(adb, serial):
+    """Write stock splloader.bin to spl_a/spl_b and stock boot_b.img from rooted Android."""
+    print("\n=== Repair eMMC boot chain (restore stock SPL + boot_b) ===")
+    for path, expected, label in (
+        (STOCK_SPL_IMAGE, EXPECTED_SPL_SHA256, r"restore\splloader.bin"),
+        (STOCK_BOOT_B_IMAGE, EXPECTED_BOOT_B_SHA256, r"restore\boot_b.img"),
+    ):
+        if not path.exists():
+            raise ScriptError(f"stock image not found: {path}")
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ScriptError(
+                f"{label} sha256 mismatch ({actual[:16]}..., expected {expected[:16]}...); refusing to write"
+            )
+    if boot_chain_hashes(adb, serial) is None:
+        raise ScriptError(
+            "adb shell root (su) is required for the boot-chain repair; enable "
+            "Magisk -> Settings -> Superuser access -> 'Apps and ADB' first"
+        )
+    rc, out = run([adb, "-s", serial, "push", str(STOCK_SPL_IMAGE), "/data/local/tmp/spl_stock.bin"], timeout=120)
+    if rc != 0 or "error" in (out or "").lower():
+        raise ScriptError(f"adb push of restore\\splloader.bin failed: {out.strip()}")
+    rc, out = run([adb, "-s", serial, "push", str(STOCK_BOOT_B_IMAGE), "/data/local/tmp/boot_b_stock.img"], timeout=300)
+    if rc != 0 or "error" in (out or "").lower():
+        raise ScriptError(f"adb push of restore\\boot_b.img failed: {out.strip()}")
+    cmd = (
+        "echo 0 > /sys/block/mmcblk0boot0/force_ro; "
+        "echo 0 > /sys/block/mmcblk0boot1/force_ro; "
+        "dd if=/data/local/tmp/spl_stock.bin of=/dev/block/mmcblk0boot0 bs=262144 count=1 conv=fsync; "
+        "dd if=/data/local/tmp/spl_stock.bin of=/dev/block/mmcblk0boot1 bs=262144 count=1 conv=fsync; "
+        "dd if=/data/local/tmp/boot_b_stock.img of=/dev/block/by-name/boot_b bs=1048576 conv=fsync; "
+        "sync"
+    )
+    rc, out = run([adb, "-s", serial, "shell", "su", "-c", cmd], timeout=240)
+    if rc != 0:
+        raise ScriptError(f"writing the stock boot chain failed (rc={rc}): {out.strip()}")
+    run([adb, "-s", serial, "shell", "rm", "-f",
+         "/data/local/tmp/spl_stock.bin", "/data/local/tmp/boot_b_stock.img"], timeout=30)
+    result = check_boot_chain(adb, serial)
+    if result is not True:
+        raise ScriptError("boot-chain repair did not verify; re-check the hashes manually")
+    print("Boot chain repaired: stock SPL (spl_a/spl_b) and stock boot_b restored and verified.")
+
+
 def root_with_magisk(adb, fastboot, serial, image_path, apk_path):
     print("\n=== Magisk root ===")
     locked = adb_getprop(adb, serial, "ro.boot.flash.locked")
@@ -314,6 +416,7 @@ def root_with_magisk(adb, fastboot, serial, image_path, apk_path):
     print("ROOT OK: magiskd is running as root.")
     print("Open the Magisk app on the phone to confirm; for adb shell root set")
     print("  Magisk -> Settings -> Superuser access -> Apps and ADB")
+    check_boot_chain(adb, serial, quiet_if_unavailable=True)
 
 
 def default_backup_dir(serial):
@@ -640,6 +743,7 @@ def status(adb, fastboot, serial_arg, force):
     locked = props.get("ro.boot.flash.locked") == "1"
     print(f"Bootloader: {'LOCKED' if locked else 'UNLOCKED'}")
     print(f"Root: {'yes (magiskd running)' if is_magisk_running(adb, serial) else 'no'}")
+    check_boot_chain(adb, serial)
     return 0
 
 
@@ -657,10 +761,22 @@ def main():
     ap.add_argument("--skip-backup", action="store_true", help="skip the AutoD full backup before unlock/root")
     ap.add_argument("--no-full-backup", action="store_true", help="back up GPT + critical partitions only (no 31 GiB eMMC image)")
     ap.add_argument("--backup-only", action="store_true", help="perform the backup and exit")
+    ap.add_argument("--repair-boot-chain", action="store_true",
+                    help="restore stock SPL (spl_a/spl_b) and boot_b from restore\\ via rooted Android, verify, and exit")
     args = ap.parse_args()
 
     adb = find_tool("adb", args.adb)
     fastboot = find_tool("fastboot", args.fastboot)
+
+    if args.repair_boot_chain:
+        serial = select_note22(adb, args.serial)
+        props = collect_props(adb, serial)
+        if not print_model_report(props, force=args.force):
+            raise ScriptError(
+                "connected device does not match the expected Ulefone Note 22 / firmware; aborting"
+            )
+        repair_boot_chain(adb, serial)
+        return
 
     if args.status:
         sys.exit(status(adb, fastboot, args.serial, args.force))

@@ -56,6 +56,12 @@ fastboot (fastbootd)** — on a phone whose bootloader is **already unlocked**.
    - verifies `magiskd` is running (`ps -A`) → prints `ROOT OK`
    - NOTE: the bootloader's own `fastboot`/AutoD path is deliberately **not** used: U-Boot runs
      `secure_avb_verify_image()` on a modified `init_boot` and panics/resets.
+5. **Boot-chain check** — after root (and in `--status` when `adb shell su` works), verifies that
+   the eMMC boot chain is stock: first 256 KiB of `spl_a` (`mmcblk0boot0`) and `spl_b`
+   (`mmcblk0boot1`) = SHA-256 `735d2b7e…`, `boot_b` = SHA-256 `03fa529b…`. A leftover
+   modified/experimental SPL from a failed AutoD `splloader` restore causes a ~73 s reboot loop
+   (kernel freezes ~47 s after start). `--repair-boot-chain` writes `restore\splloader.bin` to both
+   boot partitions and `restore\boot_b.img` to `boot_b` via rooted Android and re-verifies.
 
 ---
 
@@ -63,7 +69,8 @@ fastboot (fastbootd)** — on a phone whose bootloader is **already unlocked**.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--status` | off | Only check the connected phone: model/firmware report, `Bootloader: LOCKED/UNLOCKED`, `Root: yes/no`; exit code 0 if the device matches, 1 otherwise. No changes made. |
+| `--status` | off | Only check the connected phone: model/firmware report, `Bootloader: LOCKED/UNLOCKED`, `Root: yes/no`, and (when `adb shell su` works) the eMMC boot-chain hashes (`spl_a`/`spl_b` first 256 KiB, `boot_b`); exit code 0 if the device matches, 1 otherwise. No changes made. |
+| `--repair-boot-chain` | off | From rooted Android (`adb shell su`), restore stock `restore\splloader.bin` to both `mmcblk0boot0`/`mmcblk0boot1` (`spl_a`/`spl_b`) and `restore\boot_b.img` to `boot_b`, then verify the hashes and exit. Fixes the leftover-modified-SPL ~73 s reboot loop (and a `boot_b` still holding the DHTB exploit payload). |
 | `--serial SERIAL` | auto-detect | ADB serial of the Note 22. Needed when more than one device is connected. Auto-detection picks the device matching the Note 22 model props. |
 | `--adb PATH` | `PATH`, then Android SDK platform-tools | Path to `adb.exe`. |
 | `--fastboot PATH` | `PATH`, then Android SDK platform-tools | Path to `fastboot.exe`. |
@@ -102,6 +109,10 @@ python ulefone_note22_unlock_root.py --skip-backup
 python ulefone_note22_unlock_root.py --serial <serial>
 python ulefone_note22_unlock_root.py --adb "C:\platform-tools\adb.exe" --fastboot "C:\platform-tools\fastboot.exe"
 python ulefone_note22_unlock_root.py --image .\my_patched_init_boot.img --apk .\Magisk.apk
+
+# 7) Repair the eMMC boot chain (stock SPL + boot_b) from rooted Android
+#    (fixes the ~73 s reboot loop caused by a leftover modified SPL from a failed AutoD restore)
+python ulefone_note22_unlock_root.py --repair-boot-chain
 ```
 
 ---
@@ -132,6 +143,8 @@ python ulefone_note22_unlock_root.py --image .\my_patched_init_boot.img --apk .\
 | `device did not enter userspace fastboot (fastbootd)` | Make sure Android boots normally, then retry; `adb reboot fastboot` must show `is-userspace: yes`. |
 | `magiskd is not running after boot - root check failed` | Check the Magisk app / image matches the firmware build. |
 | `bootloader still locked after unlock` / `flash.locked` | Device not actually unlocked. |
+| `Boot chain spl_a/spl_b: MISMATCH` or `Boot chain boot_b: MISMATCH` | The post-unlock restore did not complete: a modified/experimental SPL is still in `mmcblk0boot0/1` and/or `boot_b` still holds the DHTB exploit payload. Run `python ulefone_note22_unlock_root.py --repair-boot-chain` from rooted Android (needs `adb shell su`), or follow manual §2 step 6 / §4. |
+| Phone reboots every ~73 s while Android runs (kernel freezes ~47 s after boot) | Leftover modified SPL in `spl_a`/`spl_b` from the unlock work. It is not an app/Magisk/thermal issue and a battery pull does not fix it — run `--repair-boot-chain` (or restore `restore\splloader.bin` to both `mmcblk0boot0`/`mmcblk0boot1` and `restore\boot_b.img` to `boot_b` and verify the hashes). |
 
 ---
 
