@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""Unlock the bootloader and root a Ulefone Note 22 (GQ3295RW1) via ADB/fastboot.
+
+Verified workflow for Ulefone Note 22 "GQ3295RW1_EEA" on GQ3295-RW1_EEA_V14:
+
+  1. Model check  : verifies the connected ADB device is the correct model/firmware.
+  2. Backup       : read-only AutoD downloader backup (GPT, critical partitions,
+                    full eMMC image, splloader) into a timestamped backup folder.
+                    This runs BEFORE any change; skip with --skip-backup.
+  3. Bootloader   : NOT unlocked with `fastboot oem unlock` - this Ulefone rejects that
+                    command (`FAILED (remote: 'Unlock bootloader fail.')`), just as it rejects
+                    the identifier-token and CVE-2022-38694/FDL1 routes. The Note 22 bootloader
+                    was unlocked with the custom SPL/cboot exploit chain loaded through
+                    BootROM SPRD3: a hash-fixed patched SPL (DHTB SHA-256 recomputed) loads
+                    `fdl2-cboot` staged in `boot_b`; its `set_lock_status(1)` calls the
+                    TrustOS SMC op 0x31 and writes the unlock marker into `miscdata`@0x2000.
+                    See ULEFONE_NOTE22_MANUAL_UNLOCK_ROOT.md section 2.
+                    This script therefore requires the phone to be ALREADY unlocked
+                    (ro.boot.flash.locked=0, verifiedbootstate=orange); it does backup + root.
+  4. Root (Magisk): installs the Magisk app, reboots to userspace fastboot (fastbootd)
+                    with `adb reboot fastboot` and flashes the Magisk-patched
+                    `init_boot_<slot>`.
+                    NOTE: the bootloader fastboot (and the AutoD downloader) run
+                    U-Boot's `secure_avb_verify_image()` on init_boot and PANIC on a
+                    modified image; userspace fastbootd does not, so we flash there.
+  5. Verify       : checks magiskd is running as root after reboot.
+
+Usage:
+    python ulefone_note22_unlock_root.py --status
+    python ulefone_note22_unlock_root.py --backup-only [--no-full-backup]
+    python ulefone_note22_unlock_root.py [--serial SERIAL] [--image PATH] [--apk PATH] [--yes]
+"""
+import argparse
+import binascii
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+EXPECTED_PROPS = {
+    "ro.product.manufacturer": "Ulefone",
+    "ro.product.brand": "Ulefone",
+    "ro.product.device": "GQ3295RW1",
+    "ro.product.model": "Note 22",
+    "ro.product.name": "GQ3295RW1_EEA",
+    "ro.board.platform": "sp9863a",
+    "ro.hardware": "s9863a1h10_go",
+    "ro.build.display.id": "GQ3295-RW1_EEA_V14",
+}
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_TOOLS_DIR = (
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    / "Android" / "Sdk" / "platform-tools"
+)
+DEFAULT_IMAGE = HERE / "magisk_patched-31100_TLMS9.img"
+DEFAULT_APK = HERE / "Magisk-v31.1.apk"
+EXPECTED_IMAGE_SHA256 = "07a405705395c059ae7ef89fe165701b797f849366096d54d1a9b555d5c64b80"
+
+
+class ScriptError(RuntimeError):
+    pass
+
+
+def find_tool(name, override=None):
+    if override:
+        p = Path(override)
+        if not p.exists():
+            raise ScriptError(f"{name} not found: {p}")
+        return str(p)
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = DEFAULT_TOOLS_DIR / (name + ".exe")
+    if candidate.exists():
+        return str(candidate)
+    candidate = DEFAULT_TOOLS_DIR / name
+    if candidate.exists():
+        return str(candidate)
+    raise ScriptError(
+        f"{name} not found in PATH or {DEFAULT_TOOLS_DIR}; pass --{name} PATH"
+    )
+
+
+def run(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, f"TIMEOUT after {timeout}s: {' '.join(cmd)}"
+    except OSError as exc:
+        return 126, f"OSError: {exc}"
+
+
+def adb_getprop(adb, serial, prop):
+    rc, out = run([adb, "-s", serial, "shell", "getprop", prop], timeout=20)
+    return out.strip() if rc == 0 else ""
+
+
+def adb_devices(adb):
+    rc, out = run([adb, "devices"], timeout=20)
+    entries = []
+    for line in out.splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            entries.append((parts[0], parts[1]))
+    return entries
+
+
+def fastboot_devices(fastboot):
+    rc, out = run([fastboot, "devices"], timeout=15)
+    serials = []
+    if rc != 0 and rc != 124:
+        return serials
+    for line in out.splitlines():
+        parts = line.strip().split()
+        if parts and not parts[0].startswith("<") and "fastboot" in line.lower():
+            serials.append(parts[0])
+    return serials
+
+
+def collect_props(adb, serial):
+    props = {}
+    for key in EXPECTED_PROPS:
+        props[key] = adb_getprop(adb, serial, key)
+    props["ro.boot.flash.locked"] = adb_getprop(adb, serial, "ro.boot.flash.locked")
+    props["ro.boot.verifiedbootstate"] = adb_getprop(adb, serial, "ro.boot.verifiedbootstate")
+    props["ro.boot.slot_suffix"] = adb_getprop(adb, serial, "ro.boot.slot_suffix")
+    props["ro.build.version.release"] = adb_getprop(adb, serial, "ro.build.version.release")
+    return props
+
+
+def is_target(props):
+    return (
+        props.get("ro.product.device") == EXPECTED_PROPS["ro.product.device"]
+        and props.get("ro.product.model") == EXPECTED_PROPS["ro.product.model"]
+    )
+
+
+def print_model_report(props, force=False):
+    print("Model check:")
+    ok = True
+    for key, expected in EXPECTED_PROPS.items():
+        actual = props.get(key, "")
+        match = actual == expected
+        if key == "ro.build.display.id" and not match and force:
+            print(f"  [WARN] {key}: {actual!r} (expected {expected!r}) -- forced")
+            continue
+        ok = ok and match
+        print(f"  [{'OK' if match else 'FAIL'}] {key}: {actual!r} (expected {expected!r})")
+    print(f"  slot: {props.get('ro.boot.slot_suffix')}  "
+          f"verifiedbootstate: {props.get('ro.boot.verifiedbootstate')}  "
+          f"flash.locked: {props.get('ro.boot.flash.locked')}  "
+          f"android: {props.get('ro.build.version.release')}")
+    return ok
+
+
+def select_note22(adb, serial_arg=None):
+    entries = adb_devices(adb)
+    if serial_arg:
+        state = next((st for s, st in entries if s == serial_arg), None)
+        if state is None:
+            raise ScriptError(f"device {serial_arg} not found in 'adb devices'")
+        if state != "device":
+            raise ScriptError(f"device {serial_arg} is in state {state!r} (authorize USB debugging on the phone)")
+        return serial_arg
+    if not entries:
+        raise ScriptError(
+            "no ADB devices found. Connect the phone, enable USB debugging and accept the prompt."
+        )
+    unauthorized = [s for s, st in entries if st == "unauthorized"]
+    candidates = [
+        s for s, st in entries
+        if st == "device" and "." not in s and ":" not in s and "_adb-tls" not in s
+    ]
+    matches = []
+    for serial in candidates:
+        try:
+            props = collect_props(adb, serial)
+        except Exception:
+            continue
+        if is_target(props):
+            matches.append(serial)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ScriptError(f"multiple Note 22 devices connected: {matches} -- pass --serial")
+    detail = ", ".join(f"{s}({st})" for s, st in entries)
+    extra = f" Unauthorized device(s): {unauthorized} (accept the USB debugging prompt)." if unauthorized else ""
+    raise ScriptError(f"no connected device matches Ulefone Note 22 (GQ3295RW1). Found: {detail}.{extra}")
+
+
+def wait_for_adb(adb, serial, timeout=300, paused_setup=False):
+    deadline = time.monotonic() + timeout
+    reminded = False
+    while time.monotonic() < deadline:
+        entries = dict(adb_devices(adb))
+        state = entries.get(serial)
+        if state == "device":
+            return True
+        if state == "unauthorized" and not reminded:
+            print("  Phone is 'unauthorized' - accept the 'Allow USB debugging' prompt on the phone.")
+            reminded = True
+        time.sleep(2)
+    return False
+
+
+def wait_for_adb_or_pause(adb, serial, timeout=900):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        entries = dict(adb_devices(adb))
+        state = entries.get(serial)
+        if state == "device":
+            return True
+        time.sleep(2)
+    return False
+
+
+def wait_for_fastboot(fastboot, serial, timeout=90):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if serial in fastboot_devices(fastboot):
+            return True
+        time.sleep(1.5)
+    return False
+
+
+def unlock_bootloader(adb, fastboot, serial, assume_yes):
+    raise ScriptError(
+        "This phone is LOCKED, and the Ulefone Note 22 bootloader is NOT unlocked by "
+        "`fastboot oem unlock` (remote: 'Unlock bootloader fail.').\n"
+        "The working unlock is the custom SPL/cboot exploit chain loaded through BootROM SPRD3:\n"
+        "  hash-fixed patched SPL (DHTB SHA-256 recomputed) chainloaded with\n"
+        "  `spd_dump fdl spl-load-cboot-boot_b.bin 0x5000` -> loads fdl2-cboot staged in boot_b\n"
+        "  -> set_lock_status(1) -> TrustOS SMC op 0x31 -> unlock marker at miscdata@0x2000.\n"
+        "Full steps: ULEFONE_NOTE22_MANUAL_UNLOCK_ROOT.md section 2;\n"
+        "  artifacts: exploit_dev/ (build_payloads.py, run_spd_poll.py,\n"
+        "  autod_write_multi.py, spl-load-cboot-boot_b.bin, fdl2-cboot.bin, stock backups).\n"
+        "Unlock the phone with that procedure first, then re-run this script: once unlocked it\n"
+        "performs the backup and roots via fastbootd."
+    )
+
+
+def is_magisk_running(adb, serial):
+    rc, out = run([adb, "-s", serial, "shell", "ps", "-A"], timeout=20)
+    return rc == 0 and ("magiskd" in out)
+
+
+def root_with_magisk(adb, fastboot, serial, image_path, apk_path):
+    print("\n=== Magisk root ===")
+    locked = adb_getprop(adb, serial, "ro.boot.flash.locked")
+    if locked != "0":
+        raise ScriptError(f"bootloader is still locked (flash.locked={locked!r}); unlock first")
+    if is_magisk_running(adb, serial):
+        print("Magisk is already running (magiskd). Nothing to do.")
+        return
+    if not image_path.exists():
+        raise ScriptError(f"Magisk-patched init_boot image not found: {image_path}")
+    image_sha = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    print(f"Image: {image_path} ({image_path.stat().st_size} bytes, sha256 {image_sha[:16]}...)")
+    if image_sha != EXPECTED_IMAGE_SHA256:
+        print("  [warn] image sha256 differs from the known V14 Magisk patch; make sure it matches your firmware")
+    if apk_path and apk_path.exists():
+        print("Installing Magisk app...")
+        rc, out = run([adb, "-s", serial, "install", "-r", str(apk_path)], timeout=120)
+        print("  " + (out.strip().splitlines()[-1] if out.strip() else f"rc={rc}"))
+        if "Success" not in out:
+            print("  [warn] Magisk APK install did not report Success; continuing")
+    print("Rebooting to userspace fastboot (fastbootd)...")
+    rc, out = run([adb, "-s", serial, "reboot", "fastboot"], timeout=30)
+    if not wait_for_fastboot(fastboot, serial, timeout=90):
+        raise ScriptError("fastboot device did not appear after 'adb reboot fastboot'")
+    rc, out = run([fastboot, "-s", serial, "getvar", "is-userspace"], timeout=20)
+    if "yes" not in (out or "").lower():
+        raise ScriptError("device did not enter userspace fastboot (fastbootd)")
+    print("In fastbootd.")
+    rc, out = run([fastboot, "-s", serial, "getvar", "current-slot"], timeout=20)
+    m = re.search(r"current-slot:\s*([ab])", out or "")
+    slot = m.group(1) if m else "a"
+    partition = f"init_boot_{slot}"
+    print(f"Flashing {partition} via fastbootd...")
+    rc, out = run([fastboot, "-s", serial, "flash", partition, str(image_path)], timeout=180)
+    print((out or "").strip())
+    if rc != 0 or "FAILED" in (out or "").upper():
+        raise ScriptError(f"fastbootd flash of {partition} failed")
+    print("Flash OK. Rebooting...")
+    run([fastboot, "-s", serial, "reboot"], timeout=30)
+    if not wait_for_adb(adb, serial, timeout=180):
+        raise ScriptError("phone did not come back on ADB after flashing init_boot")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if adb_getprop(adb, serial, "sys.boot_completed") == "1":
+            break
+        time.sleep(2)
+    else:
+        raise ScriptError("android did not finish booting")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if is_magisk_running(adb, serial):
+            break
+        time.sleep(2)
+    else:
+        raise ScriptError("magiskd is not running after boot - root check failed")
+    print("ROOT OK: magiskd is running as root.")
+    print("Open the Magisk app on the phone to confirm; for adb shell root set")
+    print("  Magisk -> Settings -> Superuser access -> Apps and ADB")
+
+
+def default_backup_dir(serial):
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return Path.cwd() / f"ulefone-note22-backup-{ts}"
+
+
+def autod_checksum(data):
+    even = len(data) & ~1
+    if sys.byteorder == "little":
+        total = sum(memoryview(data)[:even].cast("H"))
+    else:
+        total = sum(data[i] | (data[i + 1] << 8) for i in range(0, even, 2))
+    if len(data) != even:
+        total += data[-1]
+    total = (total & 65535) + (total >> 16)
+    total += total >> 16
+    result = (~total) & 65535
+    return ((result << 8) | (result >> 8)) & 65535
+
+
+class AutoDLink:
+    ALLOWED = {0x00, 0x04, 0x05, 0x06, 0x07, 0x0C, 0x0D, 0x10,
+               0x11, 0x12, 0x13, 0x1A, 0x21, 0x2D, 0x43}
+
+    def __init__(self, port):
+        self.port = port
+        self.mode = "crc"
+        self.transcode = True
+        self.pending = bytearray()
+
+    def receive(self, timeout=8):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while self.pending and self.pending[0] != 0x7E:
+                del self.pending[0]
+            if self.pending:
+                if self.transcode:
+                    try:
+                        end = self.pending.index(0x7E, 1)
+                    except ValueError:
+                        end = -1
+                elif len(self.pending) >= 5:
+                    end = 7 + struct.unpack_from(">H", self.pending, 3)[0]
+                    if len(self.pending) <= end:
+                        end = -1
+                    elif self.pending[end] != 0x7E:
+                        raise ScriptError("raw packet end marker mismatch")
+                else:
+                    end = -1
+                if end >= 0:
+                    encoded = bytes(self.pending[1:end])
+                    del self.pending[:end + 1]
+                    if not encoded:
+                        continue
+                    decoded = bytearray() if self.transcode else bytearray(encoded)
+                    escaped = False
+                    if self.transcode:
+                        for byte in encoded:
+                            if escaped:
+                                decoded.append(byte ^ 0x20)
+                                escaped = False
+                            elif byte == 0x7D:
+                                escaped = True
+                            else:
+                                decoded.append(byte)
+                    if escaped or len(decoded) < 6:
+                        raise ScriptError("malformed download packet")
+                    kind, size = struct.unpack_from(">HH", decoded)
+                    if len(decoded) != size + 6:
+                        raise ScriptError("download packet length mismatch")
+                    expected = struct.unpack_from(">H", decoded, len(decoded) - 2)[0]
+                    body = bytes(decoded[:-2])
+                    current = autod_checksum(body) if self.mode == "sum" else binascii.crc_hqx(body, 0)
+                    if current == expected:
+                        pass
+                    elif kind == 0x81 and self.mode == "crc" and autod_checksum(body) == expected:
+                        self.mode = "sum"
+                    elif kind == 0x81 and self.mode == "sum" and binascii.crc_hqx(body, 0) == expected:
+                        self.mode = "crc"
+                    else:
+                        raise ScriptError("download packet checksum mismatch")
+                    return kind, bytes(decoded[4:-2])
+            self.pending.extend(self.port.read(self.port.in_waiting or 1))
+        raise TimeoutError("no valid download packet received")
+
+    def handshake(self):
+        self.port.write(b"\x7e")
+        kind, payload = self.receive()
+        if kind != 0x81:
+            raise ScriptError("expected version reply")
+        return payload
+
+    def command(self, kind, payload=b"", timeout=8):
+        if kind not in self.ALLOWED:
+            raise ScriptError(f"command {kind:#x} not allowed")
+        body = struct.pack(">HH", kind, len(payload)) + payload
+        digest = binascii.crc_hqx(body, 0) if self.mode == "crc" else autod_checksum(body)
+        raw = body + struct.pack(">H", digest)
+        if self.transcode:
+            raw = raw.replace(b"\x7d", b"\x7d\x5d").replace(b"\x7e", b"\x7d\x5e")
+        self.port.write(b"\x7e" + raw + b"\x7e")
+        return self.receive(timeout)
+
+
+def autod_expect(link, kind, payload=b"", wanted=0x80, timeout=15):
+    reply, data = link.command(kind, payload, timeout)
+    if reply != wanted:
+        raise ScriptError(f"AutoD command {kind:#x} rejected: {reply:#x}")
+    return data
+
+
+def decode_gpt(data):
+    block_size = 512
+    if data[510:512] != b"\x55\xaa" or data[512:520] != b"EFI PART":
+        raise ScriptError("read succeeded but no valid MBR/GPT header was found")
+    header_size, header_crc = struct.unpack_from("<II", data, 512 + 12)
+    if not 92 <= header_size <= block_size:
+        raise ScriptError("unexpected GPT header length")
+    header = bytearray(data[512:512 + header_size])
+    struct.pack_into("<I", header, 16, 0)
+    if binascii.crc32(header) & 0xFFFFFFFF != header_crc:
+        raise ScriptError("GPT header CRC mismatch")
+    entries_lba, count, entry_size, entries_crc = struct.unpack_from("<QIII", data, 512 + 72)
+    start = entries_lba * block_size
+    table = data[start:start + count * entry_size]
+    if len(table) != count * entry_size or binascii.crc32(table) & 0xFFFFFFFF != entries_crc:
+        raise ScriptError("GPT partition-entry CRC mismatch or truncated table")
+    parts = []
+    for i in range(count):
+        entry = table[i * entry_size:(i + 1) * entry_size]
+        if entry[:16] == bytes(16):
+            continue
+        first, last = struct.unpack_from("<QQ", entry, 32)
+        name = entry[56:128].decode("utf-16le").split("\0", 1)[0]
+        parts.append({"name": name, "first_lba": first, "last_lba": last,
+                      "bytes": (last - first + 1) * block_size})
+    return parts
+
+
+def autod_read_to_file(link, name, size, target, offset=0, step=0xF000):
+    if len(name) >= 36 or not (0 < size < 2**64) or offset < 0:
+        raise ScriptError("invalid read bounds/name")
+    wide = offset + size >= 2**32
+    select = name.encode("utf-16le").ljust(72, b"\0")
+    select += struct.pack("<QQ", offset + size, 0) if wide else struct.pack("<I", offset + size)
+    autod_expect(link, 0x10, select)
+    digest = hashlib.sha256()
+    received = 0
+    started = last_report = time.monotonic()
+    try:
+        with open(target, "wb") as f:
+            while received < size:
+                length = min(step, size - received)
+                where = offset + received
+                request = struct.pack("<IQ", length, where) if wide else struct.pack("<II", length, where)
+                chunk = autod_expect(link, 0x11, request, wanted=0x93, timeout=30)
+                if len(chunk) != length:
+                    raise ScriptError(f"short read at {where:#x}: {len(chunk)}/{length}")
+                f.write(chunk)
+                digest.update(chunk)
+                received += len(chunk)
+                now = time.monotonic()
+                if now - last_report >= 10:
+                    rate = received / max(now - started, 1e-6) / 2**20
+                    print(f"    {target.name}: {received}/{size} ({100 * received / size:.1f}%) {rate:.1f} MiB/s", flush=True)
+                    last_report = now
+    finally:
+        autod_expect(link, 0x12)
+    if received != size:
+        raise ScriptError(f"incomplete read: {received}/{size}")
+    return digest.hexdigest()
+
+
+def do_backup(adb, serial, backup_dir, full=True):
+    try:
+        import serial as pyserial
+        from serial.tools import list_ports
+    except ImportError:
+        raise ScriptError("pyserial is required for the AutoD backup (pip install pyserial)")
+
+    print("\n=== Full backup before unlock/root (AutoD, read-only) ===")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Backup directory: {backup_dir}")
+
+    rc, props_text = run([adb, "-s", serial, "shell", "getprop"], timeout=30)
+    (backup_dir / "device-props.txt").write_text(props_text or "", encoding="utf-8")
+    rc, dev_text = run([adb, "devices", "-l"], timeout=20)
+    (backup_dir / "adb-devices.txt").write_text(dev_text or "", encoding="utf-8")
+
+    print("Rebooting to U-Boot AutoD downloader (adb reboot autodloader)...")
+    run([adb, "-s", serial, "reboot", "autodloader"], timeout=30)
+
+    deadline = time.monotonic() + 60
+    port_name = None
+    while time.monotonic() < deadline:
+        targets = [p for p in list_ports.comports() if p.vid == 0x1782 and p.pid == 0x4D00]
+        if len(targets) == 1:
+            port_name = targets[0].device
+            break
+        time.sleep(0.5)
+    if not port_name:
+        raise ScriptError("AutoD download device (VID 1782:4D00) did not appear; no backup done")
+    print(f"Connected: {port_name}")
+
+    manifest = {}
+    with pyserial.Serial(port_name, 115200, timeout=0.1, write_timeout=5,
+                         dsrdtr=False, rtscts=False) as port:
+        port.dtr = False
+        port.rts = False
+        link = AutoDLink(port)
+        version = link.handshake()
+        if not version.startswith(b"SPRD4:AutoD"):
+            raise ScriptError(f"unexpected download mode version: {version!r}")
+        autod_expect(link, 0x00)
+        autod_expect(link, 0x04, timeout=15)
+        if not link.handshake().startswith(b"SPRD4:AutoD"):
+            raise ScriptError("unexpected second-stage download mode")
+        autod_expect(link, 0x00)
+        reply, info = link.command(0x04, timeout=15)
+        if reply not in (0x80, 0x96):
+            raise ScriptError("AutoD stage transition failed")
+        (backup_dir / "loader-info.bin").write_bytes(info)
+        flags = {}
+        if info.startswith(b"newt"):
+            off = 4
+            while off + 4 <= len(info):
+                tag, size = struct.unpack_from("<HH", info, off)
+                off += 4
+                if off + size > len(info):
+                    break
+                flags[tag] = int.from_bytes(info[off:off + size], "little")
+                off += size
+        if flags.get(0):
+            autod_expect(link, 0x21)
+            link.transcode = False
+
+        def read_gpt_bytes():
+            buf = bytearray()
+            autod_expect(link, 0x10, "user_partition".encode("utf-16le").ljust(72, b"\0") + struct.pack("<I", 32768))
+            try:
+                while len(buf) < 32768:
+                    length = min(4096, 32768 - len(buf))
+                    chunk = autod_expect(link, 0x11, struct.pack("<II", length, len(buf)), wanted=0x93)
+                    buf.extend(chunk)
+            finally:
+                autod_expect(link, 0x12)
+            return bytes(buf)
+
+        gpt1 = read_gpt_bytes()
+        gpt2 = read_gpt_bytes()
+        if gpt1 != gpt2:
+            raise ScriptError("repeated GPT reads differ")
+        parts = decode_gpt(gpt1)
+        (backup_dir / "pgpt-primary.bin").write_bytes(gpt1)
+        (backup_dir / "partition-table.json").write_text(json.dumps(parts, indent=2), encoding="utf-8")
+        print(f"GPT OK: {len(parts)} partitions")
+
+        def save(name, size, fname, offset=0):
+            target = backup_dir / fname
+            print(f"  reading {fname} ({size} bytes)...", flush=True)
+            sha = autod_read_to_file(link, name, size, target, offset)
+            manifest[fname] = {"partition": name, "offset": offset, "bytes": size, "sha256": sha}
+            print(f"  saved {fname}  sha256 {sha[:16]}...", flush=True)
+
+        by_name = {p["name"]: p for p in parts}
+        priorities = ["init_boot_a", "init_boot_b", "boot_a", "boot_b",
+                      "vendor_boot_a", "vendor_boot_b", "uboot_a", "uboot_b",
+                      "prodnv", "miscdata", "misc", "persist", "metadata", "calinv"]
+        priorities += [p["name"] for p in parts if p["name"].startswith(
+            ("trustos", "sml_", "teecfg_", "vbmeta", "l_fixnv", "l_runtimenv", "l_deltanv", "avbmeta"))]
+        for name in dict.fromkeys(priorities):
+            p = by_name.get(name)
+            if p:
+                save("user_partition", p["bytes"], name + ".img", p["first_lba"] * 512)
+
+        if full:
+            total = (struct.unpack_from("<Q", gpt1, 512 + 32)[0] + 1) * 512
+            free = shutil.disk_usage(str(backup_dir)).free
+            print(f"Full eMMC user area: {total} bytes ({total / 2**30:.1f} GiB); free disk: {free / 2**30:.1f} GiB")
+            if free < total + 2**30:
+                raise ScriptError("not enough free disk space for the full eMMC backup; free space or use --no-full-backup")
+            save("user_partition", total, "emmc-user-area.img", 0)
+
+        try:
+            save("splloader", 256 * 1024, "splloader-256KiB.bin", 0)
+        except Exception as exc:
+            print(f"  splloader read failed: {exc}")
+            manifest["splloader-256KiB.bin"] = {"status": "failed", "error": str(exc)}
+
+        (backup_dir / "backup-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        (backup_dir / "BACKUP-RESULT.txt").write_text(
+            "AutoD read-only backup completed before unlock/root.\n"
+            f"entries: {len(manifest)}\n"
+            f"full eMMC image: {'yes' if full else 'no'}\n", encoding="utf-8")
+        print("Backup saved:", backup_dir)
+
+        try:
+            link.command(0x05, timeout=5)
+            print("Device reset sent.")
+        except Exception as exc:
+            print(f"reset send failed: {exc}")
+
+    if not wait_for_adb(adb, serial, timeout=240):
+        raise ScriptError("phone did not return to Android after the backup reboot")
+    print("Phone is back in Android after the backup.")
+
+
+def status(adb, fastboot, serial_arg, force):
+    print(f"adb     : {adb}")
+    print(f"fastboot: {fastboot}")
+    try:
+        serial = select_note22(adb, serial_arg)
+    except ScriptError as exc:
+        print(f"Model check: FAILED - {exc}")
+        return 1
+    props = collect_props(adb, serial)
+    ok = print_model_report(props, force=force)
+    print(f"serial: {serial}")
+    if not ok:
+        print("Result: connected device is NOT the expected Ulefone Note 22 / firmware.")
+        return 1
+    print("Result: connected device matches Ulefone Note 22 (GQ3295RW1).")
+    locked = props.get("ro.boot.flash.locked") == "1"
+    print(f"Bootloader: {'LOCKED' if locked else 'UNLOCKED'}")
+    print(f"Root: {'yes (magiskd running)' if is_magisk_running(adb, serial) else 'no'}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Unlock bootloader + Magisk root for Ulefone Note 22 (GQ3295RW1)")
+    ap.add_argument("--serial", help="ADB serial (auto-detected when omitted)")
+    ap.add_argument("--adb", help="path to adb executable")
+    ap.add_argument("--fastboot", help="path to fastboot executable")
+    ap.add_argument("--image", default=str(DEFAULT_IMAGE), help="Magisk-patched init_boot image")
+    ap.add_argument("--apk", default=str(DEFAULT_APK), help="Magisk app APK")
+    ap.add_argument("--yes", action="store_true", help="kept for compatibility (unlock is not done by this script: see section 2 of the manual MD)")
+    ap.add_argument("--force", action="store_true", help="allow a different build fingerprint than V14")
+    ap.add_argument("--status", action="store_true", help="only check model/lock/root state and exit")
+    ap.add_argument("--backup-dir", help="backup destination (default: .\\ulefone-note22-backup-<timestamp>)")
+    ap.add_argument("--skip-backup", action="store_true", help="skip the AutoD full backup before unlock/root")
+    ap.add_argument("--no-full-backup", action="store_true", help="back up GPT + critical partitions only (no 31 GiB eMMC image)")
+    ap.add_argument("--backup-only", action="store_true", help="perform the backup and exit")
+    args = ap.parse_args()
+
+    adb = find_tool("adb", args.adb)
+    fastboot = find_tool("fastboot", args.fastboot)
+
+    if args.status:
+        sys.exit(status(adb, fastboot, args.serial, args.force))
+
+    serial = select_note22(adb, args.serial)
+    props = collect_props(adb, serial)
+    if not print_model_report(props, force=args.force):
+        raise ScriptError(
+            "connected device does not match the expected Ulefone Note 22 / firmware; aborting"
+        )
+
+    locked = props.get("ro.boot.flash.locked") == "1"
+    rooted = is_magisk_running(adb, serial)
+
+    if (args.backup_only or not args.skip_backup) and (args.backup_only or not rooted):
+        backup_dir = Path(args.backup_dir) if args.backup_dir else default_backup_dir(serial)
+        do_backup(adb, serial, backup_dir, full=not args.no_full_backup)
+        props = collect_props(adb, serial)
+        if not print_model_report(props, force=args.force):
+            raise ScriptError("device no longer matches the expected model after backup; aborting")
+        locked = props.get("ro.boot.flash.locked") == "1"
+
+    if args.backup_only:
+        print("Backup-only run finished.")
+        return
+
+    if locked:
+        unlock_bootloader(adb, fastboot, serial, args.yes)
+    else:
+        print("Bootloader already unlocked - skipping unlock.")
+
+    root_with_magisk(adb, fastboot, serial, Path(args.image), Path(args.apk))
+    print("\nAll done.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ScriptError as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        sys.exit(130)
