@@ -738,14 +738,27 @@ def is_magisk_running(adb, serial):
     return rc == 0 and ("magiskd" in out)
 
 
+SHA256_EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def adb_shell_su(adb, serial, cmd, timeout=120):
+    """Run a shell command as root via `adb shell su -c '<cmd>'` (quoting preserved)."""
+    quoted = "'" + cmd.replace("'", "'\"'\"'") + "'"
+    return run([adb, "-s", serial, "shell", f"su -c {quoted}"], timeout=timeout)
+
+
 def adb_su_read_sha256(adb, serial, device_path, dd_args):
     """sha256 of a device block-device region via adb shell root, or None when su is unavailable."""
     cmd = f"dd if={device_path} {dd_args} 2>/dev/null | sha256sum"
-    rc, out = run([adb, "-s", serial, "shell", "su", "-c", cmd], timeout=90)
+    rc, out = adb_shell_su(adb, serial, cmd, timeout=90)
     if rc != 0:
         return None
     m = re.search(r"\b([0-9a-fA-F]{64})\b", out or "")
-    return m.group(1).lower() if m else None
+    if not m:
+        return None
+    digest = m.group(1).lower()
+    # `su` missing/permission denied can pipe empty output into sha256sum (hash of empty input)
+    return None if digest == SHA256_EMPTY else digest
 
 
 def boot_chain_hashes(adb, serial):
@@ -817,7 +830,7 @@ def repair_boot_chain(adb, serial):
         "dd if=/data/local/tmp/boot_b_stock.img of=/dev/block/by-name/boot_b bs=1048576 conv=fsync; "
         "sync"
     )
-    rc, out = run([adb, "-s", serial, "shell", "su", "-c", cmd], timeout=240)
+    rc, out = adb_shell_su(adb, serial, cmd, timeout=240)
     if rc != 0:
         raise ScriptError(f"writing the stock boot chain failed (rc={rc}): {out.strip()}")
     run([adb, "-s", serial, "shell", "rm", "-f",
